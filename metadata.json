@@ -1,0 +1,6 @@
+{
+  "name": "Enterprise Analytics Portal",
+  "description": "Multi-model Power BI semantic analytics portal powered by DuckDB-WASM, Apache Arrow, AG Grid, ECharts, and an Excel-style formula engine for 5M–50M row datasets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
