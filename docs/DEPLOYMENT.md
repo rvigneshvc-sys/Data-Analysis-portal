@@ -12,7 +12,13 @@ npm run dev
 ```
 The Express + Vite full-stack server runs on `http://localhost:3000`.
 
-## 3. Non-Azure Container Deployment (Docker / Linux VM / Cloud Run / Fly.io)
+## 3. Vercel Free Deployment
+The repository includes `/vercel.json` and `/api/index.ts` so Vercel serves both the React SPA (`dist/`) and the Express backend (`/api/*`):
+1. Push your repository to GitHub and import it in Vercel (Framework Preset: **Vite**).
+2. Add a random `SESSION_SECRET` environment variable in **Vercel Project Settings -> Environment Variables** so session tokens remain valid across serverless instances.
+3. Click **Deploy**.
+
+## 4. Non-Azure Container Deployment (Docker / Linux VM / Cloud Run / Fly.io)
 Build and run anywhere with Docker:
 ```bash
 docker compose up --build -d

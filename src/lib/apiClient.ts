@@ -17,6 +17,7 @@ import type {
 } from '../types/analytics';
 
 let memorySessionToken: string | null = null;
+let currentUserId = 'usr-admin-01';
 
 export function setSessionToken(token: string | null): void {
   memorySessionToken = token;
@@ -26,7 +27,7 @@ export function getSessionToken(): string | null {
   return memorySessionToken;
 }
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): Promise<T> {
   const headers = new Headers(init?.headers || {});
   if (!headers.has('Content-Type') && !(init?.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
@@ -36,6 +37,16 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   const resp = await fetch(url, { ...init, headers });
+  if (
+    resp.status === 401 &&
+    allowRetry &&
+    !url.startsWith('/api/auth/login') &&
+    !url.startsWith('/api/powerbi/service/')
+  ) {
+    await loginSession(currentUserId);
+    return apiFetch<T>(url, init, false);
+  }
+
   if (!resp.ok) {
     let message = `Request failed (${resp.status})`;
     try {
@@ -54,10 +65,11 @@ export async function fetchDirectory(): Promise<{ entraConfigured: boolean; user
 }
 
 export async function loginSession(userId?: string): Promise<{ token: string; user: AuthUser }> {
+  if (userId) currentUserId = userId;
   const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ userId }),
-  });
+    body: JSON.stringify({ userId: currentUserId }),
+  }, false);
   setSessionToken(res.token);
   return res;
 }
@@ -172,7 +184,11 @@ export async function fetchGridPage(payload: {
   });
 }
 
-export async function fetchArrowStreamBuffer(filters: AnalyticsFilterState, limit = 25_000): Promise<Uint8Array> {
+export async function fetchArrowStreamBuffer(
+  filters: AnalyticsFilterState,
+  limit = 25_000,
+  allowRetry = true
+): Promise<Uint8Array> {
   const headers = new Headers({ 'Content-Type': 'application/json' });
   if (memorySessionToken) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
@@ -182,6 +198,10 @@ export async function fetchArrowStreamBuffer(filters: AnalyticsFilterState, limi
     headers,
     body: JSON.stringify({ filters, limit }),
   });
+  if (resp.status === 401 && allowRetry) {
+    await loginSession(currentUserId);
+    return fetchArrowStreamBuffer(filters, limit, false);
+  }
   if (!resp.ok) {
     throw new Error(`Arrow stream failed (${resp.status})`);
   }
