@@ -141,6 +141,18 @@ class BrowserDuckDbEngine {
     };
   }
 
+  async clearTable(tableName = 'fact_analytics'): Promise<void> {
+    this.arrowFallbackTable = null;
+    this.loadedRows = 0;
+    if (this.mode === 'duckdb-wasm' && this.conn) {
+      try {
+        await this.conn.query(`DROP TABLE IF EXISTS ${tableName}`);
+      } catch {
+        // ignore if table didn't exist
+      }
+    }
+  }
+
   getStatus() {
     return {
       mode: this.mode,

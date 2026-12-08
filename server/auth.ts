@@ -4,6 +4,9 @@ import type { AuditLogEntry, AuthUser, UserRole } from '../src/types/analytics.t
 
 const SESSION_SIGNING_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
+const VALID_ROLES: UserRole[] = ['Admin', 'Executive', 'Analyst', 'Viewer'];
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const ENTERPRISE_DIRECTORY: AuthUser[] = [
   {
     id: 'usr-admin-01',
@@ -11,8 +14,9 @@ const ENTERPRISE_DIRECTORY: AuthUser[] = [
     email: 'rvignesh.vc@flipkart.com',
     role: 'Admin',
     tenantId: process.env.AZURE_TENANT_ID || 'ent-tenant-84a2-99c1',
-    allowedModels: ['loss-summary-model', 'inventory-model', 'disposal-model', 'recovery-model', 'sr-model'],
+    allowedModels: ['*'],
     authMethod: process.env.AZURE_CLIENT_ID ? 'entra-id' : 'enterprise-sso',
+    isPrimary: true,
   },
   {
     id: 'usr-exec-02',
@@ -20,7 +24,7 @@ const ENTERPRISE_DIRECTORY: AuthUser[] = [
     email: 'ananya.sharma@enterprise.com',
     role: 'Executive',
     tenantId: process.env.AZURE_TENANT_ID || 'ent-tenant-84a2-99c1',
-    allowedModels: ['loss-summary-model', 'recovery-model', 'sr-model'],
+    allowedModels: ['*'],
     authMethod: 'enterprise-sso',
   },
   {
@@ -29,7 +33,7 @@ const ENTERPRISE_DIRECTORY: AuthUser[] = [
     email: 'karthik.nair@enterprise.com',
     role: 'Analyst',
     tenantId: process.env.AZURE_TENANT_ID || 'ent-tenant-84a2-99c1',
-    allowedModels: ['loss-summary-model', 'inventory-model', 'disposal-model', 'recovery-model'],
+    allowedModels: ['*'],
     authMethod: 'enterprise-sso',
   },
   {
@@ -38,43 +42,12 @@ const ENTERPRISE_DIRECTORY: AuthUser[] = [
     email: 'meera.iyer@enterprise.com',
     role: 'Viewer',
     tenantId: process.env.AZURE_TENANT_ID || 'ent-tenant-84a2-99c1',
-    allowedModels: ['loss-summary-model'],
+    allowedModels: [],
     authMethod: 'enterprise-sso',
   },
 ];
 
-const auditLogs: AuditLogEntry[] = [
-  {
-    id: 'aud-1001',
-    timestamp: new Date(Date.now() - 1000 * 60 * 18).toISOString(),
-    actorEmail: 'rvignesh.vc@flipkart.com',
-    actorRole: 'Admin',
-    action: 'MODEL_SYNC',
-    resource: 'Loss Summary Model + Recovery Model',
-    details: 'Refreshed columnar Arrow partition cache (18.4M rows indexed)',
-    status: 'SUCCESS',
-  },
-  {
-    id: 'aud-1002',
-    timestamp: new Date(Date.now() - 1000 * 60 * 11).toISOString(),
-    actorEmail: 'karthik.nair@enterprise.com',
-    actorRole: 'Analyst',
-    action: 'DAX_EXECUTE',
-    resource: 'SELECTCOLUMNS Cross-Model Join',
-    details: 'Joined Loss Summary x SR Model on FSN (INNER JOIN)',
-    status: 'SUCCESS',
-  },
-  {
-    id: 'aud-1003',
-    timestamp: new Date(Date.now() - 1000 * 60 * 4).toISOString(),
-    actorEmail: 'meera.iyer@enterprise.com',
-    actorRole: 'Viewer',
-    action: 'MODEL_ACCESS',
-    resource: 'Disposal Model',
-    details: 'Blocked access to Disposal Model (Viewer role restricted to Loss Summary)',
-    status: 'DENIED',
-  },
-];
+const auditLogs: AuditLogEntry[] = [];
 
 export function recordAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): AuditLogEntry {
   const created: AuditLogEntry = {
@@ -91,8 +64,86 @@ export function getAuditLogs(): AuditLogEntry[] {
   return auditLogs;
 }
 
+export function clearAuditLogs(): void {
+  auditLogs.length = 0;
+}
+
 export function getDirectoryUsers(): AuthUser[] {
   return ENTERPRISE_DIRECTORY;
+}
+
+export function addDirectoryUser(input: { name: string; email: string; role: UserRole }): AuthUser {
+  const cleanName = input.name.trim().slice(0, 80);
+  const cleanEmail = input.email.trim().toLowerCase().slice(0, 120);
+
+  if (!cleanName) {
+    throw new Error('Full name is required.');
+  }
+  if (!EMAIL_PATTERN.test(cleanEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  if (!VALID_ROLES.includes(input.role)) {
+    throw new Error('Invalid role specified.');
+  }
+  if (ENTERPRISE_DIRECTORY.some((u) => u.email.toLowerCase() === cleanEmail)) {
+    throw new Error(`A user with email ${cleanEmail} already exists in the directory.`);
+  }
+
+  const created: AuthUser = {
+    id: `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    name: cleanName,
+    email: cleanEmail,
+    role: input.role,
+    tenantId: process.env.AZURE_TENANT_ID || 'ent-tenant-84a2-99c1',
+    allowedModels: input.role === 'Viewer' ? [] : ['*'],
+    authMethod: process.env.AZURE_CLIENT_ID ? 'entra-id' : 'enterprise-sso',
+  };
+
+  ENTERPRISE_DIRECTORY.push(created);
+  return created;
+}
+
+export function updateDirectoryUserRole(userId: string, newRole: UserRole): AuthUser {
+  if (!VALID_ROLES.includes(newRole)) {
+    throw new Error('Invalid role specified.');
+  }
+  const target = ENTERPRISE_DIRECTORY.find((u) => u.id === userId);
+  if (!target) {
+    throw new Error('User not found in directory.');
+  }
+
+  if (target.role === 'Admin' && newRole !== 'Admin') {
+    const adminCount = ENTERPRISE_DIRECTORY.filter((u) => u.role === 'Admin').length;
+    if (adminCount <= 1) {
+      throw new Error('At least one Admin must remain in the directory.');
+    }
+  }
+
+  target.role = newRole;
+  target.allowedModels = newRole === 'Viewer' ? [] : ['*'];
+  return target;
+}
+
+export function removeDirectoryUser(userId: string, actorId?: string): boolean {
+  const idx = ENTERPRISE_DIRECTORY.findIndex((u) => u.id === userId);
+  if (idx === -1) return false;
+
+  const target = ENTERPRISE_DIRECTORY[idx];
+  if (target.isPrimary) {
+    throw new Error('The primary Admin account cannot be removed.');
+  }
+  if (actorId && target.id === actorId) {
+    throw new Error('You cannot remove your currently active session user.');
+  }
+  if (target.role === 'Admin') {
+    const adminCount = ENTERPRISE_DIRECTORY.filter((u) => u.role === 'Admin').length;
+    if (adminCount <= 1) {
+      throw new Error('At least one Admin must remain in the directory.');
+    }
+  }
+
+  ENTERPRISE_DIRECTORY.splice(idx, 1);
+  return true;
 }
 
 export function signSessionToken(user: AuthUser): string {

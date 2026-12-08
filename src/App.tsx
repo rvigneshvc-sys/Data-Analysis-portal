@@ -11,6 +11,7 @@ import {
   Table2,
   X,
 } from 'lucide-react';
+import { ClearDataButton } from './components/ClearDataButton';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FormulaAndGridWorkbench } from './components/FormulaAndGridWorkbench';
 import { GovernanceAndMailer } from './components/GovernanceAndMailer';
@@ -36,7 +37,7 @@ const NAV_ITEMS: Array<{
   Icon: typeof BarChart3;
 }> = [
   { id: 'dashboard', label: 'Executive Dashboard', breadcrumb: 'Executive Overview', Icon: BarChart3 },
-  { id: 'models', label: 'Semantic Models', breadcrumb: 'Power BI Models & Joins', Icon: Database },
+  { id: 'models', label: 'Semantic Models', breadcrumb: 'Power BI Models & Data', Icon: Database },
   { id: 'grid', label: 'Formula & Grid', breadcrumb: 'Formula Studio & AG Grid', Icon: Grid3X3 },
   { id: 'pivot', label: 'Pivot Analysis', breadcrumb: 'Pivot Matrix & Drilldown', Icon: Table2 },
   { id: 'governance', label: 'Security & Mailer', breadcrumb: 'RBAC, Audit & Auto-Mailer', Icon: Shield },
@@ -47,6 +48,8 @@ function PortalShell() {
   const toggleTheme = useAnalyticsStore((s) => s.toggleTheme);
   const activeSection = useAnalyticsStore((s) => s.activeSection);
   const setActiveSection = useAnalyticsStore((s) => s.setActiveSection);
+  const powerBiModalOpen = useAnalyticsStore((s) => s.powerBiModalOpen);
+  const setPowerBiModalOpen = useAnalyticsStore((s) => s.setPowerBiModalOpen);
   const user = useAnalyticsStore((s) => s.user);
   const setUser = useAnalyticsStore((s) => s.setUser);
   const selectedModels = useAnalyticsStore((s) => s.selectedModels);
@@ -54,7 +57,6 @@ function PortalShell() {
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [powerBiModalOpen, setPowerBiModalOpen] = useState(false);
 
   useEffect(() => {
     loginSession('usr-admin-01')
@@ -129,7 +131,10 @@ function PortalShell() {
         <div className="border-t border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <div className="font-medium text-slate-700 dark:text-slate-300">Active Workspace</div>
           <div className="mt-1 tabular-nums">
-            {selectedModels.length} Semantic Models · {formulas.length} Formulas
+            {selectedModels.length} Models · {formulas.length} Formulas
+          </div>
+          <div className="mt-2.5">
+            <ClearDataButton label="Clear All Data" compact />
           </div>
           {user && (
             <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
@@ -188,7 +193,7 @@ function PortalShell() {
             </div>
           ) : !user ? (
             <div className="border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
-              Initializing Entra ID session & Power BI Semantic Model workspace...
+              Initializing session workspace...
             </div>
           ) : (
             <>

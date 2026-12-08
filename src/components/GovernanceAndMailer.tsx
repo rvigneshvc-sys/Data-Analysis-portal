@@ -1,21 +1,32 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarClock, Mail, Play, Plus, ShieldCheck, UserCheck } from 'lucide-react';
+import { CalendarClock, Mail, Play, Plus, ShieldCheck, Trash2, UserCheck, UserPlus } from 'lucide-react';
 import {
+  clearAuditLogsApi,
+  createDirectoryUserApi,
   createMailScheduleApi,
+  deleteDirectoryUserApi,
+  deleteMailScheduleApi,
   fetchAuditLogs,
   fetchDirectory,
   fetchMailSchedules,
   loginSession,
   runMailScheduleNowApi,
   toggleMailScheduleApi,
+  updateDirectoryUserRoleApi,
 } from '../lib/apiClient';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
+import type { UserRole } from '../types/analytics';
 
 export function GovernanceAndMailer() {
   const queryClient = useQueryClient();
   const user = useAnalyticsStore((s) => s.user);
   const setUser = useAnalyticsStore((s) => s.setUser);
+
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('Admin');
+  const [userActionError, setUserActionError] = useState<string | null>(null);
 
   const [schedName, setSchedName] = useState('');
   const [frequency, setFrequency] = useState<'Daily' | 'Weekly' | 'Monthly'>('Daily');
@@ -24,7 +35,7 @@ export function GovernanceAndMailer() {
   const [recipientsText, setRecipientsText] = useState('rvignesh.vc@flipkart.com');
   const [previewDigest, setPreviewDigest] = useState<{ message: string; html?: string } | null>(null);
 
-  const { data: dirData } = useQuery({
+  const { data: dirData, error: dirError } = useQuery({
     queryKey: ['auth-directory'],
     queryFn: fetchDirectory,
   });
@@ -45,8 +56,57 @@ export function GovernanceAndMailer() {
   const switchRoleMutation = useMutation({
     mutationFn: (userId: string) => loginSession(userId),
     onSuccess: (res) => {
+      setUserActionError(null);
       setUser(res.user);
       queryClient.invalidateQueries();
+    },
+  });
+
+  const addUserMutation = useMutation({
+    mutationFn: () =>
+      createDirectoryUserApi({
+        name: newUserName.trim(),
+        email: newUserEmail.trim(),
+        role: newUserRole,
+      }),
+    onSuccess: () => {
+      setUserActionError(null);
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserRole('Admin');
+      queryClient.invalidateQueries({ queryKey: ['auth-directory'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+    },
+    onError: (err) => {
+      setUserActionError(err instanceof Error ? err.message : 'Unable to add user.');
+    },
+  });
+
+  const updateUserRoleMutation = useMutation({
+    mutationFn: ({ userId, role }: { userId: string; role: UserRole }) =>
+      updateDirectoryUserRoleApi(userId, role),
+    onSuccess: (res) => {
+      setUserActionError(null);
+      if (user && res.user.id === user.id) {
+        loginSession(res.user.id).then((sessionRes) => setUser(sessionRes.user));
+      }
+      queryClient.invalidateQueries({ queryKey: ['auth-directory'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+    },
+    onError: (err) => {
+      setUserActionError(err instanceof Error ? err.message : 'Unable to update role.');
+    },
+  });
+
+  const deleteUserMutation = useMutation({
+    mutationFn: (userId: string) => deleteDirectoryUserApi(userId),
+    onSuccess: () => {
+      setUserActionError(null);
+      queryClient.invalidateQueries({ queryKey: ['auth-directory'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+    },
+    onError: (err) => {
+      setUserActionError(err instanceof Error ? err.message : 'Unable to remove user.');
     },
   });
 
@@ -61,7 +121,7 @@ export function GovernanceAndMailer() {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
-        viewId: 'view-exec-loss-recovery',
+        viewId: 'active-workspace',
       }),
     onSuccess: () => {
       setSchedName('');
@@ -75,6 +135,14 @@ export function GovernanceAndMailer() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['mail-schedules'] }),
   });
 
+  const deleteSchedMutation = useMutation({
+    mutationFn: (id: string) => deleteMailScheduleApi(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['mail-schedules'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+    },
+  });
+
   const runNowMutation = useMutation({
     mutationFn: (id: string) => runMailScheduleNowApi(id),
     onSuccess: (res) => {
@@ -84,11 +152,19 @@ export function GovernanceAndMailer() {
     },
   });
 
+  const clearLogsMutation = useMutation({
+    mutationFn: clearAuditLogsApi,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['audit-logs'] }),
+  });
+
   const canManageMailer = user?.role !== 'Viewer';
+  const isAdmin = user?.role === 'Admin';
+  const directoryUsers = dirData?.users || [];
+  const adminCount = directoryUsers.filter((u) => u.role === 'Admin').length;
 
   return (
     <div className="space-y-6">
-      {/* Entra ID / RBAC Identity Switcher & Dataset Permissions */}
+      {/* Entra ID / RBAC Identity Switcher & User Directory Management */}
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
           <div className="flex items-center gap-2">
@@ -96,20 +172,83 @@ export function GovernanceAndMailer() {
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">Role-Based Security & Identity Directory</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {dirData?.entraConfigured ? 'Microsoft Entra ID OAuth2 connected' : 'Built-in Enterprise SSO & HMAC-SHA256 Bearer sessions (no Azure account required)'}
+                {dirData?.entraConfigured ? 'Microsoft Entra ID OAuth2 connected' : 'Enterprise SSO & HMAC-SHA256 Bearer sessions'} ·{' '}
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  {adminCount} {adminCount === 1 ? 'Admin' : 'Admins'} configured
+                </span>
               </p>
             </div>
           </div>
           {user && (
             <div className="text-xs text-slate-600 dark:text-slate-300">
-              Active Principal: <span className="font-semibold">{user.email}</span> · Role: <span className="font-semibold text-sky-600">{user.role}</span>
+              Active Principal: <span className="font-semibold">{user.email}</span> · Role:{' '}
+              <span className="font-semibold text-sky-600">{user.role}</span>
             </div>
           )}
         </div>
 
+        {/* Add User / Assign Backup 2nd Admin (Admin-only) */}
+        {isAdmin ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newUserName.trim() || !newUserEmail.trim() || addUserMutation.isPending) return;
+              addUserMutation.mutate();
+            }}
+            className="mt-4 grid grid-cols-1 gap-3 border border-slate-200 bg-slate-50 p-4 md:grid-cols-6 dark:border-slate-800 dark:bg-slate-950"
+          >
+            <input
+              type="text"
+              value={newUserName}
+              onChange={(e) => setNewUserName(e.target.value)}
+              placeholder="Full name (e.g. Backup Admin)..."
+              className="h-9 border border-slate-200 bg-white px-3 text-xs text-slate-900 md:col-span-2 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <input
+              type="email"
+              value={newUserEmail}
+              onChange={(e) => setNewUserEmail(e.target.value)}
+              placeholder="Work email address..."
+              className="h-9 border border-slate-200 bg-white px-3 text-xs text-slate-900 md:col-span-2 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <select
+              value={newUserRole}
+              onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+              aria-label="New user role"
+              className="h-9 border border-slate-200 bg-white px-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="Admin">Admin (Backup / Co-Admin)</option>
+              <option value="Executive">Executive</option>
+              <option value="Analyst">Analyst</option>
+              <option value="Viewer">Viewer</option>
+            </select>
+            <button
+              type="submit"
+              disabled={!newUserName.trim() || !newUserEmail.trim() || addUserMutation.isPending}
+              className="flex h-9 items-center justify-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>{addUserMutation.isPending ? 'Adding...' : 'Add User'}</span>
+            </button>
+          </form>
+        ) : (
+          <div className="mt-4 border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+            Only an Admin principal can add users, assign a backup Admin, or remove directory accounts. Switch to an Admin session below to manage users.
+          </div>
+        )}
+
+        {(userActionError || dirError) && (
+          <div className="mt-3 border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+            {userActionError || (dirError instanceof Error ? dirError.message : 'Unable to load directory.')}
+          </div>
+        )}
+
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {(dirData?.users || []).map((u) => {
+          {directoryUsers.map((u) => {
             const isCurrent = u.id === user?.id;
+            const canRemove = isAdmin && !u.isPrimary && !isCurrent && !(u.role === 'Admin' && adminCount <= 1);
+            const isOnlyAdmin = u.role === 'Admin' && adminCount <= 1;
+
             return (
               <div
                 key={u.id}
@@ -120,13 +259,54 @@ export function GovernanceAndMailer() {
                 }`}
               >
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-start justify-between gap-2">
                     <span className="text-sm font-semibold text-slate-900 dark:text-white">{u.name}</span>
-                    <span className="font-mono text-xs font-medium text-sky-700 dark:text-sky-400">{u.role}</span>
+                    <div className="flex items-center gap-1.5">
+                      {isAdmin ? (
+                        <select
+                          value={u.role}
+                          disabled={updateUserRoleMutation.isPending || isOnlyAdmin}
+                          title={isOnlyAdmin ? 'At least one Admin is required' : `Change role for ${u.name}`}
+                          aria-label={`Role for ${u.name}`}
+                          onChange={(e) =>
+                            updateUserRoleMutation.mutate({
+                              userId: u.id,
+                              role: e.target.value as UserRole,
+                            })
+                          }
+                          className="h-6 border border-slate-200 bg-white px-1.5 font-mono text-[11px] font-medium text-sky-700 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-400"
+                        >
+                          <option value="Admin">Admin</option>
+                          <option value="Executive">Executive</option>
+                          <option value="Analyst">Analyst</option>
+                          <option value="Viewer">Viewer</option>
+                        </select>
+                      ) : (
+                        <span className="font-mono text-xs font-medium text-sky-700 dark:text-sky-400">{u.role}</span>
+                      )}
+                      {canRemove && (
+                        <button
+                          type="button"
+                          disabled={deleteUserMutation.isPending}
+                          onClick={() => deleteUserMutation.mutate(u.id)}
+                          aria-label={`Remove ${u.name}`}
+                          title={`Remove ${u.name}`}
+                          className="p-1 text-slate-400 hover:text-rose-600 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">{u.email}</div>
                   <div className="mt-3 text-[11px] text-slate-600 dark:text-slate-300">
-                    Allowed Models ({u.allowedModels.length}/5): {u.allowedModels.map((m) => m.replace('-model', '')).join(' · ')}
+                    {u.role === 'Admin'
+                      ? u.isPrimary
+                        ? 'Primary Admin · Full system & user control'
+                        : 'Co-Admin (Backup) · Full system & user control'
+                      : u.allowedModels.includes('*')
+                        ? 'Full dataset & Power BI access'
+                        : 'Read-only dataset access'}
                   </div>
                 </div>
                 <button
@@ -222,49 +402,66 @@ export function GovernanceAndMailer() {
         )}
 
         <div className="mt-4 space-y-2.5">
-          {(schedData?.schedules || []).map((sched) => (
-            <div
-              key={sched.id}
-              className="flex flex-col justify-between gap-3 border border-slate-200 p-4 md:flex-row md:items-center dark:border-slate-800"
-            >
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-                  <CalendarClock className="h-4 w-4 text-sky-600" />
-                  <span>{sched.name}</span>
-                </div>
-                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  {sched.frequency} · {sched.format} · {sched.provider} · Recipients: {sched.recipients.join(', ')}
-                </div>
-                {sched.lastStatus && (
-                  <div className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">{sched.lastStatus}</div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!canManageMailer || toggleSchedMutation.isPending}
-                  onClick={() => toggleSchedMutation.mutate(sched.id)}
-                  className={`h-8 whitespace-nowrap border px-3 text-xs font-medium disabled:opacity-50 ${
-                    sched.enabled
-                      ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400'
-                      : 'border-slate-300 text-slate-500 dark:border-slate-700'
-                  }`}
-                >
-                  {sched.enabled ? 'Enabled' : 'Paused'}
-                </button>
-                <button
-                  type="button"
-                  disabled={!canManageMailer || runNowMutation.isPending}
-                  onClick={() => runNowMutation.mutate(sched.id)}
-                  className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  <Play className="h-3 w-3" />
-                  <span>Run Now</span>
-                </button>
-              </div>
+          {(schedData?.schedules || []).length === 0 ? (
+            <div className="border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800">
+              No report schedules created yet. Add one above to automate exports.
             </div>
-          ))}
+          ) : (
+            (schedData?.schedules || []).map((sched) => (
+              <div
+                key={sched.id}
+                className="flex flex-col justify-between gap-3 border border-slate-200 p-4 md:flex-row md:items-center dark:border-slate-800"
+              >
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                    <CalendarClock className="h-4 w-4 text-sky-600" />
+                    <span>{sched.name}</span>
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {sched.frequency} · {sched.format} · {sched.provider} · Recipients: {sched.recipients.join(', ')}
+                  </div>
+                  {sched.lastStatus && (
+                    <div className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">{sched.lastStatus}</div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!canManageMailer || toggleSchedMutation.isPending}
+                    onClick={() => toggleSchedMutation.mutate(sched.id)}
+                    className={`h-8 whitespace-nowrap border px-3 text-xs font-medium disabled:opacity-50 ${
+                      sched.enabled
+                        ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400'
+                        : 'border-slate-300 text-slate-500 dark:border-slate-700'
+                    }`}
+                  >
+                    {sched.enabled ? 'Enabled' : 'Paused'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canManageMailer || runNowMutation.isPending}
+                    onClick={() => runNowMutation.mutate(sched.id)}
+                    className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    <Play className="h-3 w-3" />
+                    <span>Run Now</span>
+                  </button>
+                  {canManageMailer && (
+                    <button
+                      type="button"
+                      disabled={deleteSchedMutation.isPending}
+                      onClick={() => deleteSchedMutation.mutate(sched.id)}
+                      className="flex h-8 items-center border border-slate-200 px-2.5 text-slate-400 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700"
+                      aria-label={`Delete ${sched.name}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
         </div>
 
         {previewDigest && (
@@ -288,14 +485,33 @@ export function GovernanceAndMailer() {
 
       {/* Live Security & Query Audit Logs */}
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="text-base font-semibold text-slate-900 dark:text-white">Security & Query Audit Logs</h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          Immutable governance stream covering model access, DAX execution, view mutations, and RBAC rejections
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">Security & Query Audit Logs</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Live activity stream covering logins, dataset imports, Power BI pulls, deletions, and access checks
+            </p>
+          </div>
+          {canManageMailer && (auditData?.logs?.length ?? 0) > 0 && (
+            <button
+              type="button"
+              disabled={clearLogsMutation.isPending}
+              onClick={() => clearLogsMutation.mutate()}
+              className="flex h-8 items-center gap-1.5 border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Clear Logs</span>
+            </button>
+          )}
+        </div>
 
         {auditError ? (
           <div className="mt-4 border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
             {auditError instanceof Error ? auditError.message : 'Insufficient permissions to read audit logs.'}
+          </div>
+        ) : (auditData?.logs || []).length === 0 ? (
+          <div className="mt-4 border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800">
+            No audit log entries recorded.
           </div>
         ) : (
           <div className="mt-4 max-h-72 overflow-auto border border-slate-200 dark:border-slate-800">

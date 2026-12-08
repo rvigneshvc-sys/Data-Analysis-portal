@@ -5,9 +5,11 @@ import type { CascadingOptions, FilterCondition, FilterOperator } from '../types
 
 interface FilterBarProps {
   cascading?: CascadingOptions;
+  availableFields?: string[];
+  rightActions?: React.ReactNode;
 }
 
-const RULE_FIELDS = ['City', 'Vertical', 'Brand', 'Month', 'Loss Value', 'Sales Value', 'Recovery Value', 'Units'];
+const DEFAULT_RULE_FIELDS = ['City', 'Vertical', 'Brand', 'Month', 'Loss Value', 'Sales Value', 'Recovery Value', 'Units'];
 const RULE_OPERATORS: Array<{ value: FilterOperator; label: string }> = [
   { value: 'eq', label: '=' },
   { value: 'gt', label: '>' },
@@ -17,19 +19,20 @@ const RULE_OPERATORS: Array<{ value: FilterOperator; label: string }> = [
   { value: 'contains', label: 'CONTAINS' },
 ];
 
-export function FilterBar({ cascading }: FilterBarProps) {
+export function FilterBar({ cascading, availableFields, rightActions }: FilterBarProps) {
   const filters = useAnalyticsStore((s) => s.filters);
   const updateFilters = useAnalyticsStore((s) => s.updateFilters);
   const resetFilters = useAnalyticsStore((s) => s.resetFilters);
 
   const [showRuleBuilder, setShowRuleBuilder] = useState(false);
-  const [ruleField, setRuleField] = useState('City');
+  const ruleFields = availableFields?.length ? availableFields : DEFAULT_RULE_FIELDS;
+  const [ruleField, setRuleField] = useState(ruleFields[0] || 'City');
   const [ruleOp, setRuleOp] = useState<FilterOperator>('eq');
-  const [ruleVal, setRuleVal] = useState('Bangalore');
+  const [ruleVal, setRuleVal] = useState('');
   const [ruleValTo, setRuleValTo] = useState('');
 
-  const cities = cascading?.cities ?? ['Bangalore', 'Mumbai', 'Delhi NCR', 'Hyderabad', 'Chennai', 'Pune', 'Kolkata', 'Ahmedabad'];
-  const verticals = cascading?.verticals ?? ['Electronics', 'Mobiles', 'Appliances', 'Fashion', 'Home & Living', 'FMCG'];
+  const cities = cascading?.cities ?? [];
+  const verticals = cascading?.verticals ?? [];
 
   const toggleMulti = (key: 'cities' | 'verticals', val: string) => {
     const current = filters[key];
@@ -67,7 +70,7 @@ export function FilterBar({ cascading }: FilterBarProps) {
 
   return (
     <section className="border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
@@ -75,7 +78,7 @@ export function FilterBar({ cascading }: FilterBarProps) {
               type="text"
               value={filters.searchFsn}
               onChange={(e) => updateFilters({ searchFsn: e.target.value })}
-              placeholder="Search FSN, Brand, City..."
+              placeholder="Search rows..."
               className="h-9 w-56 border border-slate-200 bg-slate-50 pl-8 pr-3 text-sm text-slate-900 outline-none focus:border-sky-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
@@ -120,27 +123,6 @@ export function FilterBar({ cascading }: FilterBarProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="flex items-center border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-950">
-            {[
-              { label: '5M Rows', mult: 1 },
-              { label: '25M Rows', mult: 5 },
-              { label: '50M Rows', mult: 10 },
-            ].map((opt) => (
-              <button
-                key={opt.mult}
-                type="button"
-                onClick={() => updateFilters({ scaleMultiplier: opt.mult })}
-                className={`whitespace-nowrap px-2.5 py-1 text-xs font-medium transition-colors ${
-                  filters.scaleMultiplier === opt.mult
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
           {hasActiveFilters && (
             <button
               type="button"
@@ -148,55 +130,62 @@ export function FilterBar({ cascading }: FilterBarProps) {
               className="flex h-9 items-center gap-1 whitespace-nowrap border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset</span>
+              <span>Reset Filters</span>
             </button>
           )}
+          {rightActions}
         </div>
       </div>
 
-      <div className="mt-3 flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">Cities</span>
-          {cities.map((city) => {
-            const active = filters.cities.includes(city);
-            return (
-              <button
-                key={city}
-                type="button"
-                onClick={() => toggleMulti('cities', city)}
-                className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  active
-                    ? 'border-sky-600 bg-sky-600 text-white'
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600'
-                }`}
-              >
-                {city}
-              </button>
-            );
-          })}
-        </div>
+      {(cities.length > 0 || verticals.length > 0) && (
+        <div className="mt-3 flex flex-col gap-2.5 border-t border-slate-100 pt-3 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800">
+          {cities.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">Cities</span>
+              {cities.map((city) => {
+                const active = filters.cities.includes(city);
+                return (
+                  <button
+                    key={city}
+                    type="button"
+                    onClick={() => toggleMulti('cities', city)}
+                    className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-sky-600 bg-sky-600 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    {city}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">Verticals</span>
-          {verticals.map((vert) => {
-            const active = filters.verticals.includes(vert);
-            return (
-              <button
-                key={vert}
-                type="button"
-                onClick={() => toggleMulti('verticals', vert)}
-                className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  active
-                    ? 'border-teal-700 bg-teal-700 text-white'
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600'
-                }`}
-              >
-                {vert}
-              </button>
-            );
-          })}
+          {verticals.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">Verticals</span>
+              {verticals.map((vert) => {
+                const active = filters.verticals.includes(vert);
+                return (
+                  <button
+                    key={vert}
+                    type="button"
+                    onClick={() => toggleMulti('verticals', vert)}
+                    className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-teal-700 bg-teal-700 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    {vert}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {showRuleBuilder && (
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
@@ -205,7 +194,7 @@ export function FilterBar({ cascading }: FilterBarProps) {
             onChange={(e) => setRuleField(e.target.value)}
             className="h-9 border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           >
-            {RULE_FIELDS.map((f) => (
+            {ruleFields.map((f) => (
               <option key={f} value={f}>{f}</option>
             ))}
           </select>
@@ -222,7 +211,7 @@ export function FilterBar({ cascading }: FilterBarProps) {
             type="text"
             value={ruleVal}
             onChange={(e) => setRuleVal(e.target.value)}
-            placeholder={ruleOp === 'in' ? 'Electronics, Mobiles' : 'Value'}
+            placeholder="Value..."
             className="h-9 w-44 border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           />
           {ruleOp === 'between' && (

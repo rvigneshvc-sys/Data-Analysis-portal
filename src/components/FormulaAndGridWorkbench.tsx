@@ -27,6 +27,7 @@ import { fetchArrowStreamBuffer, fetchGridPage } from '../lib/apiClient';
 import { duckDbEngine, type DuckDbQueryResult } from '../lib/duckdbEngine';
 import { FORMULA_FUNCTIONS, validateAndCompileFormula } from '../lib/formulaEngine';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
+import { ClearDataButton } from './ClearDataButton';
 import { FilterBar } from './FilterBar';
 import type { CalculatedField } from '../types/analytics';
 
@@ -35,12 +36,11 @@ ModuleRegistry.registerModules([AllCommunityModule]);
 const DEFAULT_DUCKDB_SQL = `SELECT
   City,
   COUNT(*) AS Row_Count,
-  ROUND(SUM("Loss Value") / 10000000.0, 2) AS Loss_Cr,
-  ROUND(SUM("Recovery Value") / 10000000.0, 2) AS Recovery_Cr,
-  ROUND(AVG("Loss Value"), 0) AS Avg_Loss
+  ROUND(SUM("Loss Value"), 2) AS Total_Loss,
+  ROUND(SUM("Recovery Value"), 2) AS Total_Recovery
 FROM fact_analytics
 GROUP BY City
-ORDER BY Loss_Cr DESC`;
+ORDER BY Total_Loss DESC`;
 
 export function FormulaAndGridWorkbench() {
   const theme = useAnalyticsStore((s) => s.theme);
@@ -51,19 +51,20 @@ export function FormulaAndGridWorkbench() {
   const setFormulas = useAnalyticsStore((s) => s.setFormulas);
   const duckdbStatus = useAnalyticsStore((s) => s.duckdbStatus);
   const setDuckdbStatus = useAnalyticsStore((s) => s.setDuckdbStatus);
+  const setPowerBiModalOpen = useAnalyticsStore((s) => s.setPowerBiModalOpen);
 
   const gridRef = useRef<AgGridReact>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
-  const [sortBy, setSortBy] = useState('Loss Value');
+  const [sortBy, setSortBy] = useState('');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
-  const [pinnedCols, setPinnedCols] = useState<string[]>(['FSN', 'City']);
-  const [groupByField, setGroupByField] = useState<'none' | 'City' | 'Vertical' | 'Brand'>('none');
+  const [pinnedCols, setPinnedCols] = useState<string[]>([]);
+  const [groupByField, setGroupByField] = useState<string>('none');
 
   // Formula Editor State
-  const [formulaName, setFormulaName] = useState('Net Margin Risk');
-  const [formulaExpr, setFormulaExpr] = useState('([Loss Value] - [Recovery Value]) / [Sales Value]');
-  const [formulaFormat, setFormulaFormat] = useState<'currency' | 'percent' | 'number'>('percent');
+  const [formulaName, setFormulaName] = useState('');
+  const [formulaExpr, setFormulaExpr] = useState('');
+  const [formulaFormat, setFormulaFormat] = useState<'currency' | 'percent' | 'number'>('number');
   const [showAutocomplete, setShowAutocomplete] = useState(false);
 
   // DuckDB SQL Console State
@@ -76,19 +77,6 @@ export function FormulaAndGridWorkbench() {
     setPage(1);
   }, [filters]);
 
-  const availableColNames = useMemo(() => {
-    const names = new Set(selectedColumns.map((c) => c.alias));
-    ['Loss Value', 'Sales Value', 'NLC', 'Units', 'SR Value', 'Salvage', 'Recovery Value', 'Disposal Cost'].forEach((n) =>
-      names.add(n)
-    );
-    return Array.from(names);
-  }, [selectedColumns]);
-
-  const liveValidation = useMemo(
-    () => validateAndCompileFormula(formulaExpr, availableColNames),
-    [formulaExpr, availableColNames]
-  );
-
   const { data: gridData, isFetching } = useQuery({
     queryKey: ['grid-page', filters, page, pageSize, sortBy, sortDir, selectedColumns, formulas, joins],
     queryFn: () =>
@@ -96,7 +84,7 @@ export function FormulaAndGridWorkbench() {
         filters,
         page,
         pageSize,
-        sortBy,
+        sortBy: sortBy || undefined,
         sortDir,
         selectedColumns,
         formulas,
@@ -105,9 +93,38 @@ export function FormulaAndGridWorkbench() {
     placeholderData: (prev) => prev,
   });
 
-  // Stream Apache Arrow IPC into DuckDB-WASM Web Worker whenever filters change
+  const hasRows = (gridData?.totalRows ?? 0) > 0;
+
+  const availableColNames = useMemo(() => {
+    const names = new Set<string>(selectedColumns.map((c) => c.alias));
+    const sampleRow = gridData?.rows?.[0];
+    if (sampleRow) {
+      Object.keys(sampleRow).forEach((k) => names.add(k));
+    }
+    return Array.from(names);
+  }, [selectedColumns, gridData?.rows]);
+
+  const liveValidation = useMemo(
+    () => validateAndCompileFormula(formulaExpr, availableColNames),
+    [formulaExpr, availableColNames]
+  );
+
+  // Stream Apache Arrow IPC into DuckDB-WASM Web Worker whenever filters/data change
   useEffect(() => {
     let cancelled = false;
+    if (!hasRows) {
+      duckDbEngine.clearTable().then(() => {
+        if (!cancelled) {
+          setDuckdbStatus({ ready: false, mode: 'idle', rowsLoaded: 0, loadTimeMs: 0 });
+          setSqlResult(null);
+          setSqlError(null);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     (async () => {
       try {
         const ipcBytes = await fetchArrowStreamBuffer(filters, 20_000);
@@ -131,9 +148,10 @@ export function FormulaAndGridWorkbench() {
     return () => {
       cancelled = true;
     };
-  }, [filters]);
+  }, [filters, hasRows]);
 
   const handleRunSql = async () => {
+    if (!hasRows) return;
     setSqlRunning(true);
     setSqlError(null);
     try {
@@ -178,54 +196,33 @@ export function FormulaAndGridWorkbench() {
     [theme]
   );
 
-  // Client-side optional Grouping Summary when user selects a group dimension
   const displayedRows = useMemo(() => {
     const rawRows = gridData?.rows || [];
-    if (groupByField === 'none') return rawRows;
+    if (groupByField === 'none' || rawRows.length === 0) return rawRows;
 
     const groups = new Map<string, Record<string, string | number>>();
     for (const r of rawRows) {
       const key = String(r[groupByField] ?? 'Other');
       const existing = groups.get(key);
       if (!existing) {
-        groups.set(key, {
-          [groupByField]: key,
-          Records: 1,
-          'Loss Value': Number(r['Loss Value'] ?? 0),
-          'Sales Value': Number(r['Sales Value'] ?? 0),
-          'Recovery Value': Number(r['Recovery Value'] ?? 0),
-          'SR Value': Number(r['SR Value'] ?? 0),
-          Salvage: Number(r.Salvage ?? 0),
-          Units: Number(r.Units ?? 0),
-        });
+        const init: Record<string, string | number> = { [groupByField]: key, Records: 1 };
+        for (const [k, v] of Object.entries(r)) {
+          if (typeof v === 'number') init[k] = v;
+        }
+        groups.set(key, init);
       } else {
         existing.Records = Number(existing.Records) + 1;
-        existing['Loss Value'] = Number(existing['Loss Value']) + Number(r['Loss Value'] ?? 0);
-        existing['Sales Value'] = Number(existing['Sales Value']) + Number(r['Sales Value'] ?? 0);
-        existing['Recovery Value'] = Number(existing['Recovery Value']) + Number(r['Recovery Value'] ?? 0);
-        existing['SR Value'] = Number(existing['SR Value']) + Number(r['SR Value'] ?? 0);
-        existing.Salvage = Number(existing.Salvage) + Number(r.Salvage ?? 0);
-        existing.Units = Number(existing.Units) + Number(r.Units ?? 0);
+        for (const [k, v] of Object.entries(r)) {
+          if (typeof v === 'number') existing[k] = Number(existing[k] ?? 0) + v;
+        }
       }
     }
-
-    return Array.from(groups.values()).map((g) => {
-      const sales = Number(g['Sales Value']) || 1;
-      const loss = Number(g['Loss Value']) || 0;
-      const sr = Number(g['SR Value']) || 0;
-      const salvage = Number(g.Salvage) || 0;
-      return {
-        ...g,
-        'Loss %': Number(((loss / sales) * 100).toFixed(2)),
-        'Net Recovery': sr + salvage - loss,
-      };
-    });
+    return Array.from(groups.values());
   }, [gridData?.rows, groupByField]);
 
   const columnDefs = useMemo<ColDef[]>(() => {
-    if (groupByField !== 'none') {
-      const cols = [groupByField, 'Records', 'Loss Value', 'Sales Value', 'Recovery Value', 'Units', 'Loss %', 'Net Recovery'];
-      return cols.map((field) => {
+    if (groupByField !== 'none' && displayedRows.length > 0) {
+      return Object.keys(displayedRows[0]).map((field) => {
         const isNum = field !== groupByField;
         return {
           field,
@@ -233,24 +230,30 @@ export function FormulaAndGridWorkbench() {
           pinned: field === groupByField ? 'left' : undefined,
           sortable: true,
           filter: isNum ? 'agNumberColumnFilter' : 'agTextColumnFilter',
-          minWidth: field === groupByField ? 150 : 125,
+          minWidth: field === groupByField ? 160 : 130,
           cellClass: isNum ? 'font-mono tabular-nums text-right' : 'font-medium',
           valueFormatter: (p) => {
             if (!isNum || p.value === undefined) return String(p.value ?? '');
-            const n = Number(p.value);
-            if (field.includes('%')) return `${n.toFixed(2)}%`;
-            if (field === 'Records' || field === 'Units') return n.toLocaleString('en-IN');
-            return `₹${Math.round(n).toLocaleString('en-IN')}`;
+            return Number(p.value).toLocaleString('en-IN', { maximumFractionDigits: 2 });
           },
         };
       });
     }
 
-    const baseFields = selectedColumns.map((c) => ({
-      field: c.alias,
-      dataType: c.dataType,
-      format: c.format,
-    }));
+    const baseFields =
+      selectedColumns.length > 0
+        ? selectedColumns.map((c) => ({
+            field: c.alias,
+            dataType: c.dataType,
+            format: c.format,
+          }))
+        : Object.keys(displayedRows[0] || {})
+            .filter((k) => !formulas.some((f) => f.name === k))
+            .map((k) => ({
+              field: k,
+              dataType: typeof (displayedRows[0]?.[k]) === 'number' ? ('number' as const) : ('string' as const),
+              format: undefined,
+            }));
 
     const formulaFields = formulas
       .filter((f) => f.valid)
@@ -271,19 +274,15 @@ export function FormulaAndGridWorkbench() {
         sortable: true,
         resizable: true,
         filter: isNum ? 'agNumberColumnFilter' : 'agTextColumnFilter',
-        minWidth: col.field === 'FSN' ? 145 : 120,
+        minWidth: 130,
         cellClass: (params) => {
           const classes: string[] = [];
           if (isNum) classes.push('font-mono tabular-nums text-right');
           const num = Number(params.value);
-          if (col.field === 'Loss Value' && num > 100_000) {
-            classes.push('text-rose-600 dark:text-rose-400 font-semibold');
-          } else if (col.field === 'Net Recovery' && num < 0) {
+          if (col.field === 'Net Recovery' && num < 0) {
             classes.push('text-rose-600 dark:text-rose-400');
           } else if (col.field === 'Net Recovery' && num > 0) {
             classes.push('text-emerald-600 dark:text-emerald-400 font-semibold');
-          } else if (col.field === 'Loss %' && num > 22) {
-            classes.push('text-amber-600 dark:text-amber-400 font-semibold');
           }
           return classes.join(' ');
         },
@@ -291,12 +290,11 @@ export function FormulaAndGridWorkbench() {
           if (!isNum || p.value === undefined || p.value === null) return String(p.value ?? '');
           const n = Number(p.value);
           if (col.format === 'percent' || col.field.includes('%')) return `${n.toFixed(2)}%`;
-          if (col.field === 'Units') return n.toLocaleString('en-IN');
-          return `₹${Math.round(n).toLocaleString('en-IN')}`;
+          return n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
         },
       };
     });
-  }, [selectedColumns, formulas, pinnedCols, groupByField]);
+  }, [selectedColumns, formulas, pinnedCols, groupByField, displayedRows]);
 
   const handleSortChanged = (e: SortChangedEvent) => {
     const colState = e.api.getColumnState().find((c) => c.sort);
@@ -309,7 +307,7 @@ export function FormulaAndGridWorkbench() {
 
   const handleExportCsv = () => {
     gridRef.current?.api.exportDataAsCsv({
-      fileName: `enterprise-analytics-page-${page}.csv`,
+      fileName: `analytics-page-${page}.csv`,
     });
   };
 
@@ -317,18 +315,24 @@ export function FormulaAndGridWorkbench() {
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(displayedRows);
     XLSX.utils.book_append_sheet(wb, ws, 'Analytics Data');
-    const formulaSheet = XLSX.utils.json_to_sheet(
-      formulas.map((f) => ({ Name: f.name, Formula: f.expression, Format: f.format, Dependencies: f.dependencies.join(', ') }))
-    );
-    XLSX.utils.book_append_sheet(wb, formulaSheet, 'Calculated Formulas');
-    XLSX.writeFile(wb, `enterprise-analytics-export-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    if (formulas.length > 0) {
+      const formulaSheet = XLSX.utils.json_to_sheet(
+        formulas.map((f) => ({ Name: f.name, Formula: f.expression, Format: f.format, Dependencies: f.dependencies.join(', ') }))
+      );
+      XLSX.utils.book_append_sheet(wb, formulaSheet, 'Calculated Formulas');
+    }
+    XLSX.writeFile(wb, `analytics-export-${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
   const totalPages = gridData ? Math.max(1, Math.ceil(gridData.totalRows / pageSize)) : 1;
+  const firstCol = availableColNames[0];
 
   return (
     <div className="space-y-6">
-      <FilterBar />
+      <FilterBar
+        availableFields={availableColNames}
+        rightActions={hasRows ? <ClearDataButton /> : undefined}
+      />
 
       {/* Excel-Style Formula Studio */}
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -338,34 +342,19 @@ export function FormulaAndGridWorkbench() {
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Excel-Style Calculated Column Engine</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                AST-parsed formulas with dependency tracking and live column injection into AG Grid
+                Create Excel-style formulas referencing any loaded column in [Brackets]
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          {formulas.length > 0 && (
             <button
               type="button"
-              onClick={() => {
-                setFormulaName('Disposal Margin %');
-                setFormulaExpr('SAFE_DIV([Salvage], [Loss Value], 0)');
-                setFormulaFormat('percent');
-              }}
-              className="border border-slate-200 px-2.5 py-1 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              onClick={() => setFormulas([])}
+              className="border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
             >
-              Preset: Disposal Margin %
+              Clear All Formulas
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFormulaName('Unit Loss Exposure');
-                setFormulaExpr('ROUND(SAFE_DIV([Loss Value], [Units], 0), 2)');
-                setFormulaFormat('currency');
-              }}
-              className="border border-slate-200 px-2.5 py-1 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              Preset: Unit Loss Exposure
-            </button>
-          </div>
+          )}
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -383,9 +372,9 @@ export function FormulaAndGridWorkbench() {
                 onChange={(e) => setFormulaFormat(e.target.value as 'currency' | 'percent' | 'number')}
                 className="h-9 border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
+                <option value="number">Number</option>
                 <option value="currency">Currency (₹)</option>
                 <option value="percent">Percentage (%)</option>
-                <option value="number">Number</option>
               </select>
             </div>
 
@@ -397,7 +386,7 @@ export function FormulaAndGridWorkbench() {
                   value={formulaExpr}
                   onFocus={() => setShowAutocomplete(true)}
                   onChange={(e) => setFormulaExpr(e.target.value)}
-                  placeholder="[SR Value]+[Salvage]-[Loss Value]"
+                  placeholder="[Column A] + [Column B]"
                   className="h-9 w-full bg-transparent pr-3 font-mono text-xs text-slate-900 outline-none dark:text-slate-100"
                 />
                 <button
@@ -463,26 +452,32 @@ export function FormulaAndGridWorkbench() {
           <div className="space-y-2 lg:col-span-5">
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Active Calculated Fields ({formulas.length})</div>
             <div className="max-h-40 space-y-1.5 overflow-y-auto">
-              {formulas.map((f) => (
-                <div
-                  key={f.id}
-                  className="flex items-center justify-between border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
-                >
-                  <div className="min-w-0">
-                    <div className="font-semibold text-slate-900 dark:text-white">{f.name}</div>
-                    <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      = {f.expression} · deps: {f.dependencies.join(', ')}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setFormulas(formulas.filter((item) => item.id !== f.id))}
-                    className="ml-2 shrink-0 text-slate-400 hover:text-rose-600"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+              {formulas.length === 0 ? (
+                <div className="border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500 dark:border-slate-800">
+                  No calculated columns defined.
                 </div>
-              ))}
+              ) : (
+                formulas.map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex items-center justify-between border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 dark:text-white">{f.name}</div>
+                      <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        = {f.expression} · deps: {f.dependencies.join(', ')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFormulas(formulas.filter((item) => item.id !== f.id))}
+                      className="ml-2 shrink-0 text-slate-400 hover:text-rose-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -492,9 +487,9 @@ export function FormulaAndGridWorkbench() {
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">Enterprise Data Grid (Virtualized Server-Side Pagination)</h2>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">Data Grid (Virtualized Pagination)</h2>
             <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
-              {gridData ? `${gridData.virtualScaleRows.toLocaleString()} partitioned rows · ${gridData.totalRows.toLocaleString()} filtered base rows · ${gridData.queryTimeMs} ms` : 'Loading ledger...'}
+              {gridData ? `${gridData.totalRows.toLocaleString()} rows · ${gridData.queryTimeMs} ms` : 'Loading...'}
             </p>
           </div>
 
@@ -503,33 +498,37 @@ export function FormulaAndGridWorkbench() {
               <span>Group By:</span>
               <select
                 value={groupByField}
-                onChange={(e) => setGroupByField(e.target.value as 'none' | 'City' | 'Vertical' | 'Brand')}
-                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                onChange={(e) => setGroupByField(e.target.value)}
+                disabled={!hasRows}
+                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
                 <option value="none">Detail Rows</option>
-                <option value="City">City Summary</option>
-                <option value="Vertical">Vertical Summary</option>
-                <option value="Brand">Brand Summary</option>
+                {availableColNames.slice(0, 6).map((c) => (
+                  <option key={c} value={c}>{c} Summary</option>
+                ))}
               </select>
             </div>
 
-            <button
-              type="button"
-              onClick={() => togglePin('FSN')}
-              className={`flex h-8 items-center gap-1 border px-2.5 text-xs ${
-                pinnedCols.includes('FSN')
-                  ? 'border-sky-600 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
-                  : 'border-slate-200 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Pin className="h-3.5 w-3.5" />
-              <span>Pin FSN</span>
-            </button>
+            {firstCol && (
+              <button
+                type="button"
+                onClick={() => togglePin(firstCol)}
+                className={`flex h-8 items-center gap-1 border px-2.5 text-xs ${
+                  pinnedCols.includes(firstCol)
+                    ? 'border-sky-600 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                    : 'border-slate-200 text-slate-600 dark:border-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Pin className="h-3.5 w-3.5" />
+                <span>Pin {firstCol}</span>
+              </button>
+            )}
 
             <button
               type="button"
+              disabled={!hasRows}
               onClick={handleExportCsv}
-              className="flex h-8 items-center gap-1.5 whitespace-nowrap border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="flex h-8 items-center gap-1.5 whitespace-nowrap border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Download className="h-3.5 w-3.5" />
               <span>CSV</span>
@@ -537,8 +536,9 @@ export function FormulaAndGridWorkbench() {
 
             <button
               type="button"
+              disabled={!hasRows}
               onClick={handleExportExcel}
-              className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700"
+              className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" />
               <span>Export Excel</span>
@@ -546,18 +546,32 @@ export function FormulaAndGridWorkbench() {
           </div>
         </div>
 
-        <div className="h-[460px] w-full border border-slate-200 dark:border-slate-800">
-          <AgGridReact
-            ref={gridRef}
-            theme={gridTheme}
-            rowData={displayedRows}
-            columnDefs={columnDefs}
-            animateRows={false}
-            suppressColumnVirtualisation={false}
-            rowBuffer={20}
-            onSortChanged={handleSortChanged}
-          />
-        </div>
+        {!hasRows ? (
+          <div className="flex h-64 flex-col items-center justify-center gap-3 border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center dark:border-slate-800 dark:bg-slate-950/50">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-300">No rows available in grid</p>
+            <p className="text-xs text-slate-500">Pull data from Power BI Service or upload CSV/Excel to view and analyze rows.</p>
+            <button
+              type="button"
+              onClick={() => setPowerBiModalOpen(true)}
+              className="h-9 bg-sky-600 px-4 text-xs font-medium text-white hover:bg-sky-700"
+            >
+              Get Data from Power BI
+            </button>
+          </div>
+        ) : (
+          <div className="h-[460px] w-full border border-slate-200 dark:border-slate-800">
+            <AgGridReact
+              ref={gridRef}
+              theme={gridTheme}
+              rowData={displayedRows}
+              columnDefs={columnDefs}
+              animateRows={false}
+              suppressColumnVirtualisation={false}
+              rowBuffer={20}
+              onSortChanged={handleSortChanged}
+            />
+          </div>
+        )}
 
         {/* Pagination Controls */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
@@ -575,13 +589,13 @@ export function FormulaAndGridWorkbench() {
                 <option key={sz} value={sz}>{sz}</option>
               ))}
             </select>
-            {isFetching && <span className="text-sky-600">Streaming page...</span>}
+            {isFetching && <span className="text-sky-600">Loading page...</span>}
           </div>
 
           <div className="flex items-center gap-2 font-mono tabular-nums">
             <button
               type="button"
-              disabled={page <= 1}
+              disabled={page <= 1 || !hasRows}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
               className="flex h-8 items-center gap-1 border border-slate-200 px-2.5 disabled:opacity-40 dark:border-slate-700"
             >
@@ -593,7 +607,7 @@ export function FormulaAndGridWorkbench() {
             </span>
             <button
               type="button"
-              disabled={page >= totalPages}
+              disabled={page >= totalPages || !hasRows}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               className="flex h-8 items-center gap-1 border border-slate-200 px-2.5 disabled:opacity-40 dark:border-slate-700"
             >
@@ -612,15 +626,15 @@ export function FormulaAndGridWorkbench() {
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">DuckDB-WASM & Apache Arrow In-Browser SQL Engine</h3>
               <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                Engine: {duckdbStatus.mode} · Arrow IPC rows loaded: {duckdbStatus.rowsLoaded.toLocaleString()} · Ingestion: {duckdbStatus.loadTimeMs} ms
+                Engine: {duckdbStatus.mode} · Loaded rows: {duckdbStatus.rowsLoaded.toLocaleString()} · {duckdbStatus.loadTimeMs} ms
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={handleRunSql}
-            disabled={sqlRunning}
-            className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-teal-700 px-3 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-60"
+            disabled={sqlRunning || !hasRows}
+            className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-teal-700 px-3 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" />
             <span>{sqlRunning ? 'Executing...' : 'Run DuckDB SQL'}</span>
@@ -641,26 +655,30 @@ export function FormulaAndGridWorkbench() {
 
           <div className="lg:col-span-7">
             <div className="max-h-56 overflow-auto border border-slate-200 dark:border-slate-800">
-              <table className="w-full text-left text-xs tabular-nums">
-                <thead className="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
-                  <tr>
-                    {(sqlResult?.columns || []).map((c) => (
-                      <th key={c} className="whitespace-nowrap px-3 py-2 font-medium text-slate-600 dark:text-slate-300">{c}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {(sqlResult?.rows || []).map((r, i) => (
-                    <tr key={i}>
+              {!hasRows ? (
+                <div className="p-8 text-center text-xs text-slate-500">Load a dataset to execute DuckDB SQL queries.</div>
+              ) : (
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead className="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
+                    <tr>
                       {(sqlResult?.columns || []).map((c) => (
-                        <td key={c} className="whitespace-nowrap px-3 py-1.5 font-mono text-slate-700 dark:text-slate-300">
-                          {typeof r[c] === 'number' ? Number(r[c]).toLocaleString('en-IN') : String(r[c] ?? '')}
-                        </td>
+                        <th key={c} className="whitespace-nowrap px-3 py-2 font-medium text-slate-600 dark:text-slate-300">{c}</th>
                       ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(sqlResult?.rows || []).map((r, i) => (
+                      <tr key={i}>
+                        {(sqlResult?.columns || []).map((c) => (
+                          <td key={c} className="whitespace-nowrap px-3 py-1.5 font-mono text-slate-700 dark:text-slate-300">
+                            {typeof r[c] === 'number' ? Number(r[c]).toLocaleString('en-IN') : String(r[c] ?? '')}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </div>
             {sqlResult && (
               <div className="mt-2 text-right font-mono text-[11px] text-slate-500 tabular-nums">

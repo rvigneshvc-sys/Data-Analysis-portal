@@ -14,6 +14,7 @@ import type {
   SavedDatasetView,
   SelectedColumnSpec,
   SemanticModel,
+  UserRole,
 } from '../types/analytics';
 
 let memorySessionToken: string | null = null;
@@ -47,17 +48,37 @@ async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): 
     return apiFetch<T>(url, init, false);
   }
 
+  const rawText = await resp.text();
+  const contentType = resp.headers.get('content-type') || '';
+  const looksLikeHtml =
+    contentType.includes('text/html') || rawText.trimStart().toLowerCase().startsWith('<!doctype') || rawText.trimStart().startsWith('<html');
+
   if (!resp.ok) {
     let message = `Request failed (${resp.status})`;
-    try {
-      const errJson = (await resp.json()) as { error?: string };
-      if (errJson.error) message = errJson.error;
-    } catch {
-      // ignore non-json error body
+    if (!looksLikeHtml && rawText) {
+      try {
+        const errJson = JSON.parse(rawText) as { error?: string };
+        if (errJson.error) message = errJson.error;
+      } catch {
+        // ignore non-json error body
+      }
+    } else if (looksLikeHtml) {
+      message = `API route (${url}) returned HTML (${resp.status}) instead of JSON. Check backend server or deployment routing.`;
     }
     throw new Error(message);
   }
-  return (await resp.json()) as T;
+
+  if (looksLikeHtml) {
+    throw new Error(
+      `API route (${url}) returned HTML instead of JSON. Redeploy or hard-refresh so /api requests reach the backend service.`
+    );
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`Invalid JSON response from ${url}`);
+  }
 }
 
 export async function fetchDirectory(): Promise<{ entraConfigured: boolean; users: AuthUser[] }> {
@@ -74,12 +95,40 @@ export async function loginSession(userId?: string): Promise<{ token: string; us
   return res;
 }
 
+export async function createDirectoryUserApi(payload: {
+  name: string;
+  email: string;
+  role: UserRole;
+}): Promise<{ user: AuthUser }> {
+  return apiFetch('/api/auth/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateDirectoryUserRoleApi(
+  userId: string,
+  role: UserRole
+): Promise<{ user: AuthUser }> {
+  return apiFetch(`/api/auth/users/${encodeURIComponent(userId)}/role`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
+}
+
+export async function deleteDirectoryUserApi(userId: string): Promise<{ deleted: boolean }> {
+  return apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function fetchSemanticModels(): Promise<{
   models: Array<SemanticModel & { hasAccess: boolean }>;
   datasetStatus?: {
     isCustomDatasetActive: boolean;
     activeDatasetLabel: string;
     rowCount: number;
+    sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
   };
 }> {
   return apiFetch('/api/powerbi/models');
@@ -101,12 +150,23 @@ export async function uploadDatasetFile(payload: {
   });
 }
 
-export async function resetDatasetToDefault(): Promise<{
+export async function clearAllDatasets(): Promise<{
   rowCount: number;
   datasetLabel: string;
 }> {
-  return apiFetch('/api/datasets/reset', {
+  return apiFetch('/api/datasets/clear', {
     method: 'POST',
+  });
+}
+
+export async function deleteSemanticModel(modelId: string): Promise<{
+  removed: boolean;
+  rowCount: number;
+  datasetLabel: string;
+  sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+}> {
+  return apiFetch(`/api/datasets/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
   });
 }
 
@@ -220,6 +280,12 @@ export async function saveDatasetView(view: SavedDatasetView): Promise<{ view: S
   });
 }
 
+export async function deleteSavedViewApi(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch(`/api/views/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function fetchGeminiInsights(filters: AnalyticsFilterState): Promise<{
   insights: AiInsightCard[];
   source: 'gemini' | 'statistical';
@@ -268,6 +334,12 @@ export async function toggleMailScheduleApi(id: string): Promise<{ schedule: Mai
   });
 }
 
+export async function deleteMailScheduleApi(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch(`/api/mailer/schedules/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function runMailScheduleNowApi(id: string): Promise<{
   delivered: boolean;
   mode: string;
@@ -281,6 +353,12 @@ export async function runMailScheduleNowApi(id: string): Promise<{
 
 export async function fetchAuditLogs(): Promise<{ logs: AuditLogEntry[] }> {
   return apiFetch('/api/audit/logs');
+}
+
+export async function clearAuditLogsApi(): Promise<{ cleared: boolean }> {
+  return apiFetch('/api/audit/logs', {
+    method: 'DELETE',
+  });
 }
 
 export async function fetchPowerBiServiceStatus(): Promise<{

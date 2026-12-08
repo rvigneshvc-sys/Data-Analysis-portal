@@ -42,137 +42,19 @@ export interface UnifiedFactRow {
   'Recovery Value': number;
   'SR Value': number;
   'SLA Compliance %': number;
-  [key: string]: string | number;
+  _modelId?: string;
+  [key: string]: string | number | undefined;
 }
-
-const CITIES = ['Bangalore', 'Mumbai', 'Delhi NCR', 'Hyderabad', 'Chennai', 'Pune', 'Kolkata', 'Ahmedabad'];
-const CITY_WEIGHTS = [1.48, 1.32, 1.24, 0.96, 0.84, 0.72, 0.65, 0.54];
-
-const VERTICALS = ['Electronics', 'Mobiles', 'Appliances', 'Fashion', 'Home & Living', 'FMCG'];
-const VERTICAL_WEIGHTS = [2.25, 1.38, 0.92, 0.68, 0.56, 0.34];
-
-const BRANDS: Record<string, string[]> = {
-  Electronics: ['Sony', 'Samsung', 'LG', 'Lenovo', 'HP', 'Boat'],
-  Mobiles: ['Apple', 'Samsung', 'OnePlus', 'Xiaomi', 'Nothing'],
-  Appliances: ['Whirlpool', 'LG', 'Bosch', 'Voltas', 'IFB'],
-  Fashion: ['Nike', 'Puma', 'Levi', 'Adidas', 'Allen Solly'],
-  'Home & Living': ['Philips', 'Dyson', 'Wakefit', 'Prestige', 'Milton'],
-  FMCG: ['Unilever', 'ITC', 'Nestle', 'P&G', 'Dabur'],
-};
 
 const MONTHS = [
   'Jan 2026', 'Feb 2026', 'Mar 2026', 'Apr 2026', 'May 2026', 'Jun 2026',
   'Jul 2026', 'Aug 2026', 'Sep 2026', 'Oct 2026', 'Nov 2026', 'Dec 2026',
 ];
-const MONTH_ISO = [
-  '2026-01', '2026-02', '2026-03', '2026-04', '2026-05', '2026-06',
-  '2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12',
-];
-const MONTH_TREND = [0.78, 0.81, 0.86, 0.84, 0.91, 0.95, 0.93, 0.99, 1.08, 1.24, 1.36, 1.48];
 
-const WAREHOUSES = ['BLR-FC01', 'BOM-FC04', 'DEL-FC02', 'HYD-FC03', 'MAA-FC01', 'PNQ-FC02'];
-const DISPOSAL_REASONS = ['Transit Damage', 'Customer Return Defect', 'Packaging Breach', 'Shelf Expiry', 'Liquid Damage'];
-const RECOVERY_CHANNELS = ['Vendor Debit Note', 'Insurance Claim', 'Refurbish & Resell', 'Liquidation Partner'];
-const CLAIM_STATUSES = ['Settled', 'Approved', 'In Audit', 'Disputed'];
-const SR_CATEGORIES = ['Reverse SLA Breach', 'Seller Fault', 'Carrier Penalty', 'Fulfillment Shrink'];
-
-function seededRandom(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (1664525 * state + 1013904223) >>> 0;
-    return state / 4294967296;
-  };
-}
-
-function buildDataset(count = 60_000): UnifiedFactRow[] {
-  const rand = seededRandom(20261207);
-  const rows: UnifiedFactRow[] = new Array(count);
-
-  const pickWeighted = (items: string[], weights: number[]) => {
-    const total = weights.reduce((a, b) => a + b, 0);
-    let r = rand() * total;
-    for (let i = 0; i < items.length; i++) {
-      r -= weights[i];
-      if (r <= 0) return i;
-    }
-    return 0;
-  };
-
-  for (let i = 0; i < count; i++) {
-    const cityIdx = pickWeighted(CITIES, CITY_WEIGHTS);
-    const vertIdx = pickWeighted(VERTICALS, VERTICAL_WEIGHTS);
-    const monthIdx = Math.floor(rand() * 12);
-
-    const city = CITIES[cityIdx];
-    const vertical = VERTICALS[vertIdx];
-    const brandList = BRANDS[vertical];
-    const brand = brandList[Math.floor(rand() * brandList.length)];
-    const month = MONTHS[monthIdx];
-    const day = String(1 + Math.floor(rand() * 28)).padStart(2, '0');
-    const date = `${MONTH_ISO[monthIdx]}-${day}`;
-
-    const skuIndex = 1000 + (i % 450);
-    const fsn = `FSN-${vertical.slice(0, 3).toUpperCase()}-${skuIndex}`;
-
-    const baseNlc =
-      vertical === 'Mobiles'
-        ? 18500 + rand() * 34000
-        : vertical === 'Electronics'
-          ? 9200 + rand() * 26000
-          : vertical === 'Appliances'
-            ? 7400 + rand() * 19000
-            : vertical === 'Home & Living'
-              ? 1800 + rand() * 6400
-              : vertical === 'Fashion'
-                ? 850 + rand() * 2800
-                : 320 + rand() * 980;
-
-    const units = 1 + Math.floor(rand() * 18);
-    const nlc = Math.round(baseNlc);
-    const trend = MONTH_TREND[monthIdx] * (0.75 + rand() * 0.72);
-    const rawLoss = Math.round((nlc * units * 0.24 + (rand() > 0.88 ? 85000 : 0)) * trend);
-    const salesValue = Math.round(nlc * units * (3.1 + rand() * 3.8));
-    const srValue = Math.round(rawLoss * (0.22 + rand() * 0.28));
-    const salvage = Math.round(rawLoss * (0.11 + rand() * 0.16));
-    const recoveryValue = Math.round(srValue + salvage * 0.85);
-    const disposalCost = Math.round(rawLoss * (0.04 + rand() * 0.06));
-    const stockOnHand = 12 + Math.floor(rand() * 480);
-    const agingDays = 4 + Math.floor(rand() * 165);
-
-    rows[i] = {
-      FSN: fsn,
-      City: city,
-      Vertical: vertical,
-      Brand: brand,
-      Month: month,
-      Date: date,
-      Warehouse: WAREHOUSES[cityIdx % WAREHOUSES.length],
-      'Disposal Reason': DISPOSAL_REASONS[Math.floor(rand() * DISPOSAL_REASONS.length)],
-      'Recovery Channel': RECOVERY_CHANNELS[Math.floor(rand() * RECOVERY_CHANNELS.length)],
-      'Claim Status': CLAIM_STATUSES[Math.floor(rand() * CLAIM_STATUSES.length)],
-      'SR Category': SR_CATEGORIES[Math.floor(rand() * SR_CATEGORIES.length)],
-      'Loss Value': rawLoss,
-      'Sales Value': salesValue,
-      NLC: nlc,
-      Units: units,
-      'Stock On Hand': stockOnHand,
-      'Aging Days': agingDays,
-      'Inventory Value': Math.round(stockOnHand * nlc * 0.72),
-      'Disposal Cost': disposalCost,
-      Salvage: salvage,
-      'Recovery Value': recoveryValue,
-      'SR Value': srValue,
-      'SLA Compliance %': Number((76 + rand() * 23).toFixed(1)),
-    };
-  }
-
-  return rows;
-}
-
-const INITIAL_DATASET: UnifiedFactRow[] = buildDataset(60_000);
-let DATASET: UnifiedFactRow[] = INITIAL_DATASET;
+let DATASET: UnifiedFactRow[] = [];
 let isCustomDatasetActive = false;
-let activeDatasetLabel = 'Enterprise Multi-Model Cache (60k indexed rows)';
+let activeDatasetLabel = 'No dataset loaded';
+let activeSourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }> = [];
 
 function mapFieldAlias(row: Record<string, unknown>, candidates: string[]): unknown {
   const keys = Object.keys(row);
@@ -197,7 +79,24 @@ function toNumber(val: unknown, fallback = 0): number {
   return fallback;
 }
 
+function inferSourceColumns(rows: UnifiedFactRow[], rawKeys: string[]): Array<{ name: string; dataType: 'string' | 'number' | 'date' }> {
+  const sample = (rows[0] || {}) as Record<string, unknown>;
+  const keys = rawKeys.length > 0 ? rawKeys : Object.keys(sample).filter((k) => !k.startsWith('_'));
+  return keys
+    .filter((k) => !k.startsWith('_'))
+    .map((name) => ({
+      name,
+      dataType:
+        typeof sample[name] === 'number'
+          ? ('number' as const)
+          : /date/i.test(name)
+            ? ('date' as const)
+            : ('string' as const),
+    }));
+}
+
 export function ingestUploadedDataset(params: {
+  modelId: string;
   datasetName: string;
   rows: Array<Record<string, unknown>>;
   mode: 'replace' | 'append';
@@ -209,9 +108,8 @@ export function ingestUploadedDataset(params: {
 } {
   const incoming = params.rows.slice(0, 50_000);
   const firstRaw = incoming[0] || {};
-  const rawKeys = Object.keys(firstRaw);
+  const rawKeys = Object.keys(firstRaw).filter((k) => !k.startsWith('_'));
 
-  // Detect any numeric loss-like column if standard 'Loss Value' isn't explicitly named
   const fallbackLossKey =
     rawKeys.find((k) => /total.*loss/i.test(k)) ||
     rawKeys.find((k) => /loss/i.test(k));
@@ -219,6 +117,7 @@ export function ingestUploadedDataset(params: {
   const mapped: UnifiedFactRow[] = incoming.map((raw, idx) => {
     const sanitizedExtras: Record<string, string | number> = {};
     for (const [k, v] of Object.entries(raw)) {
+      if (k.startsWith('_')) continue;
       if (typeof v === 'number') {
         sanitizedExtras[k] = Number.isFinite(v) ? v : 0;
       } else if (typeof v === 'string') {
@@ -231,77 +130,78 @@ export function ingestUploadedDataset(params: {
     }
 
     const dateRaw = String(mapFieldAlias(raw, ['Date', 'Order Date', 'Created Date']) ?? '2026-12-01').slice(0, 10);
-    const monthNames = ['Jan 2026', 'Feb 2026', 'Mar 2026', 'Apr 2026', 'May 2026', 'Jun 2026', 'Jul 2026', 'Aug 2026', 'Sep 2026', 'Oct 2026', 'Nov 2026', 'Dec 2026'];
     const parsedMonthIdx = Number(dateRaw.split('-')[1]) - 1;
-    const inferredMonth = monthNames[parsedMonthIdx] || 'Dec 2026';
+    const inferredMonth = MONTHS[parsedMonthIdx] || 'Dec 2026';
 
     const explicitLoss = mapFieldAlias(raw, ['Loss Value', 'Loss', 'Amount', 'Damage Value', 'Shrinkage', 'SumCurrent_Month_Total_Loss_Adj']);
     const lossVal = toNumber(explicitLoss ?? (fallbackLossKey ? raw[fallbackLossKey] : 0), 0);
-    const salesVal = toNumber(mapFieldAlias(raw, ['Sales Value', 'Sales', 'Revenue', 'GMV']), Math.max(lossVal * 4, 1));
+    const salesVal = toNumber(mapFieldAlias(raw, ['Sales Value', 'Sales', 'Revenue', 'GMV']), Math.max(lossVal * 4, 0));
     const nlc = toNumber(mapFieldAlias(raw, ['NLC', 'Cost', 'Unit Cost', 'Price']), Math.round(lossVal * 0.4));
     const units = Math.max(1, Math.round(toNumber(mapFieldAlias(raw, ['Units', 'Qty', 'Quantity']), 1)));
-    const srVal = toNumber(mapFieldAlias(raw, ['SR Value', 'SR', 'Seller Recovery', 'SumNet_RI_Loss']), Math.round(lossVal * 0.25));
-    const salvage = toNumber(mapFieldAlias(raw, ['Salvage', 'Salvage Value']), Math.round(lossVal * 0.12));
+    const srVal = toNumber(mapFieldAlias(raw, ['SR Value', 'SR', 'Seller Recovery', 'SumNet_RI_Loss']), 0);
+    const salvage = toNumber(mapFieldAlias(raw, ['Salvage', 'Salvage Value']), 0);
     const recVal = toNumber(mapFieldAlias(raw, ['Recovery Value', 'Recovery', 'Recovered']), srVal + salvage);
-    const dispCost = toNumber(mapFieldAlias(raw, ['Disposal Cost', 'Disposal']), Math.round(lossVal * 0.05));
+    const dispCost = toNumber(mapFieldAlias(raw, ['Disposal Cost', 'Disposal']), 0);
 
     return {
-      FSN: String(mapFieldAlias(raw, ['FSN', 'SKU', 'Product ID', 'Item ID', 'ID']) ?? `ROW-${1000 + idx}`),
+      FSN: String(mapFieldAlias(raw, ['FSN', 'SKU', 'Product ID', 'Item ID', 'ID']) ?? `ROW-${1 + idx}`),
       City: String(mapFieldAlias(raw, ['City', 'Region', 'Hub', 'Location', 'Zone']) ?? 'All Regions'),
       Vertical: String(mapFieldAlias(raw, ['Vertical', 'Category', 'Department', 'Segment']) ?? 'All Verticals'),
-      Brand: String(mapFieldAlias(raw, ['Brand', 'Manufacturer', 'Vendor']) ?? 'Enterprise'),
+      Brand: String(mapFieldAlias(raw, ['Brand', 'Manufacturer', 'Vendor']) ?? 'Unspecified'),
       Month: String(mapFieldAlias(raw, ['Month', 'Period']) ?? inferredMonth),
       Date: /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) ? dateRaw : '2026-12-01',
-      Warehouse: String(mapFieldAlias(raw, ['Warehouse', 'FC', 'Facility']) ?? 'BLR-FC01'),
-      'Disposal Reason': String(mapFieldAlias(raw, ['Disposal Reason', 'Reason', 'Root Cause']) ?? 'Transit Damage'),
-      'Recovery Channel': String(mapFieldAlias(raw, ['Recovery Channel', 'Channel']) ?? 'Vendor Debit Note'),
-      'Claim Status': String(mapFieldAlias(raw, ['Claim Status', 'Status']) ?? 'Approved'),
-      'SR Category': String(mapFieldAlias(raw, ['SR Category', 'SR Type']) ?? 'Seller Fault'),
+      Warehouse: String(mapFieldAlias(raw, ['Warehouse', 'FC', 'Facility']) ?? 'Primary'),
+      'Disposal Reason': String(mapFieldAlias(raw, ['Disposal Reason', 'Reason', 'Root Cause']) ?? 'Unspecified'),
+      'Recovery Channel': String(mapFieldAlias(raw, ['Recovery Channel', 'Channel']) ?? 'Direct'),
+      'Claim Status': String(mapFieldAlias(raw, ['Claim Status', 'Status']) ?? 'Open'),
+      'SR Category': String(mapFieldAlias(raw, ['SR Category', 'SR Type']) ?? 'General'),
       'Loss Value': lossVal,
       'Sales Value': salesVal,
       NLC: nlc,
       Units: units,
-      'Stock On Hand': Math.round(toNumber(mapFieldAlias(raw, ['Stock On Hand', 'Stock', 'Inventory']), 100)),
-      'Aging Days': Math.round(toNumber(mapFieldAlias(raw, ['Aging Days', 'Aging']), 30)),
-      'Inventory Value': Math.round(toNumber(mapFieldAlias(raw, ['Inventory Value']), nlc * 40)),
+      'Stock On Hand': Math.round(toNumber(mapFieldAlias(raw, ['Stock On Hand', 'Stock', 'Inventory']), 0)),
+      'Aging Days': Math.round(toNumber(mapFieldAlias(raw, ['Aging Days', 'Aging']), 0)),
+      'Inventory Value': Math.round(toNumber(mapFieldAlias(raw, ['Inventory Value']), 0)),
       'Disposal Cost': dispCost,
       Salvage: salvage,
       'Recovery Value': recVal,
       'SR Value': srVal,
-      'SLA Compliance %': toNumber(mapFieldAlias(raw, ['SLA Compliance %', 'SLA']), 92.5),
+      'SLA Compliance %': toNumber(mapFieldAlias(raw, ['SLA Compliance %', 'SLA']), 0),
       ...sanitizedExtras,
+      _modelId: params.modelId,
     };
   });
 
-  if (params.mode === 'append') {
+  if (params.mode === 'append' && DATASET.length > 0) {
     DATASET = [...mapped, ...DATASET];
-    activeDatasetLabel = `${params.datasetName} + Built-in Models (${DATASET.length.toLocaleString()} rows)`;
+    activeDatasetLabel = `Combined Datasets (${DATASET.length.toLocaleString()} rows)`;
   } else {
     DATASET = mapped;
-    activeDatasetLabel = `Connected: ${params.datasetName} (${DATASET.length.toLocaleString()} rows)`;
+    activeDatasetLabel = `${params.datasetName} (${DATASET.length.toLocaleString()} rows)`;
   }
-  isCustomDatasetActive = true;
+  isCustomDatasetActive = DATASET.length > 0;
 
-  const sample = mapped[0] || {};
-  const columns = Object.keys(sample).map((name) => ({
-    name,
-    dataType:
-      name === 'Date'
-        ? ('date' as const)
-        : typeof (sample as unknown as Record<string, unknown>)[name] === 'number'
-          ? ('number' as const)
-          : ('string' as const),
-  }));
+  const sourceColumns = inferSourceColumns(mapped, rawKeys);
+  if (params.mode === 'append' && activeSourceColumns.length > 0) {
+    const merged = new Map(activeSourceColumns.map((c) => [c.name, c]));
+    for (const sc of sourceColumns) merged.set(sc.name, sc);
+    activeSourceColumns = Array.from(merged.values());
+  } else {
+    activeSourceColumns = sourceColumns;
+  }
 
-  const sourceColumns = rawKeys.map((name) => ({
-    name,
-    dataType:
-      typeof (sample as unknown as Record<string, unknown>)[name] === 'number'
-        ? ('number' as const)
-        : /date/i.test(name)
+  const sample = (mapped[0] || {}) as Record<string, unknown>;
+  const columns = Object.keys(sample)
+    .filter((k) => !k.startsWith('_'))
+    .map((name) => ({
+      name,
+      dataType:
+        name === 'Date'
           ? ('date' as const)
-          : ('string' as const),
-  }));
+          : typeof sample[name] === 'number'
+            ? ('number' as const)
+            : ('string' as const),
+    }));
 
   return {
     rowCount: DATASET.length,
@@ -311,11 +211,31 @@ export function ingestUploadedDataset(params: {
   };
 }
 
-export function resetToBenchmarkDataset(): { rowCount: number; datasetLabel: string } {
-  DATASET = INITIAL_DATASET;
+export function removeDatasetByModel(modelId: string): { rowCount: number; datasetLabel: string; sourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }> } {
+  DATASET = DATASET.filter((r) => r._modelId !== modelId);
+  if (DATASET.length === 0) {
+    isCustomDatasetActive = false;
+    activeDatasetLabel = 'No dataset loaded';
+    activeSourceColumns = [];
+  } else {
+    isCustomDatasetActive = true;
+    activeDatasetLabel = `Active Workspace (${DATASET.length.toLocaleString()} rows)`;
+    activeSourceColumns = inferSourceColumns(DATASET, []);
+  }
+  return {
+    rowCount: DATASET.length,
+    datasetLabel: activeDatasetLabel,
+    sourceColumns: activeSourceColumns,
+  };
+}
+
+export function clearAllDatasets(): { rowCount: number; datasetLabel: string } {
+  DATASET = [];
+  savedViews.length = 0;
   isCustomDatasetActive = false;
-  activeDatasetLabel = 'Enterprise Multi-Model Cache (60k indexed rows)';
-  return { rowCount: DATASET.length, datasetLabel: activeDatasetLabel };
+  activeDatasetLabel = 'No dataset loaded';
+  activeSourceColumns = [];
+  return { rowCount: 0, datasetLabel: activeDatasetLabel };
 }
 
 export function getDatasetStatus() {
@@ -323,92 +243,11 @@ export function getDatasetStatus() {
     isCustomDatasetActive,
     activeDatasetLabel,
     rowCount: DATASET.length,
+    sourceColumns: activeSourceColumns,
   };
 }
 
-const savedViews: SavedDatasetView[] = [
-  {
-    id: 'view-exec-loss-recovery',
-    name: 'Executive Loss & Net Recovery Matrix',
-    description: 'Cross-model join across Loss Summary, Recovery, SR, and Disposal keyed by FSN.',
-    selectedModels: ['loss-summary-model', 'recovery-model', 'sr-model', 'disposal-model'],
-    columns: [
-      { id: 'col-1', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'FSN', alias: 'FSN', dataType: 'string' },
-      { id: 'col-2', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'City', alias: 'City', dataType: 'string' },
-      { id: 'col-3', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Vertical', alias: 'Vertical', dataType: 'string' },
-      { id: 'col-4', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Brand', alias: 'Brand', dataType: 'string' },
-      { id: 'col-5', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Month', alias: 'Month', dataType: 'string' },
-      { id: 'col-6', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Date', alias: 'Date', dataType: 'date' },
-      { id: 'col-7', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Loss Value', alias: 'Loss Value', dataType: 'number', format: 'currency' },
-      { id: 'col-8', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Sales Value', alias: 'Sales Value', dataType: 'number', format: 'currency' },
-      { id: 'col-9', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'NLC', alias: 'NLC', dataType: 'number', format: 'currency' },
-      { id: 'col-10', modelId: 'loss-summary-model', tableName: 'Loss Summary', columnName: 'Units', alias: 'Units', dataType: 'number', format: 'number' },
-      { id: 'col-11', modelId: 'sr-model', tableName: 'SR', columnName: 'SR Value', alias: 'SR Value', dataType: 'number', format: 'currency' },
-      { id: 'col-12', modelId: 'disposal-model', tableName: 'Disposal', columnName: 'Salvage', alias: 'Salvage', dataType: 'number', format: 'currency' },
-      { id: 'col-13', modelId: 'recovery-model', tableName: 'Recovery', columnName: 'Recovery Value', alias: 'Recovery Value', dataType: 'number', format: 'currency' },
-    ],
-    joins: [
-      {
-        id: 'join-1',
-        leftModelId: 'loss-summary-model',
-        leftTable: 'Loss Summary',
-        leftKey: 'FSN',
-        rightModelId: 'recovery-model',
-        rightTable: 'Recovery',
-        rightKey: 'FSN',
-        joinType: 'LEFT',
-      },
-      {
-        id: 'join-2',
-        leftModelId: 'loss-summary-model',
-        leftTable: 'Loss Summary',
-        leftKey: 'FSN',
-        rightModelId: 'sr-model',
-        rightTable: 'SR',
-        rightKey: 'FSN',
-        joinType: 'LEFT',
-      },
-      {
-        id: 'join-3',
-        leftModelId: 'loss-summary-model',
-        leftTable: 'Loss Summary',
-        leftKey: 'FSN',
-        rightModelId: 'disposal-model',
-        rightTable: 'Disposal',
-        rightKey: 'FSN',
-        joinType: 'LEFT',
-      },
-    ],
-    formulas: [
-      {
-        id: 'f-loss-pct',
-        name: 'Loss %',
-        expression: '[Loss Value]/[Sales Value]',
-        format: 'percent',
-        dependencies: ['Loss Value', 'Sales Value'],
-        valid: true,
-      },
-      {
-        id: 'f-net-recovery',
-        name: 'Net Recovery',
-        expression: '[SR Value]+[Salvage]-[Loss Value]',
-        format: 'currency',
-        dependencies: ['SR Value', 'Salvage', 'Loss Value'],
-        valid: true,
-      },
-      {
-        id: 'f-impact',
-        name: 'Impact',
-        expression: '[NLC]*[Units]',
-        format: 'currency',
-        dependencies: ['NLC', 'Units'],
-        valid: true,
-      },
-    ],
-    createdBy: 'rvignesh.vc@flipkart.com',
-    updatedAt: '2026-12-07T10:30:00Z',
-  },
-];
+const savedViews: SavedDatasetView[] = [];
 
 export function getSavedViews(): SavedDatasetView[] {
   return savedViews;
@@ -425,8 +264,15 @@ export function upsertSavedView(view: SavedDatasetView): SavedDatasetView {
   return updated;
 }
 
+export function deleteSavedView(id: string): boolean {
+  const idx = savedViews.findIndex((v) => v.id === id);
+  if (idx < 0) return false;
+  savedViews.splice(idx, 1);
+  return true;
+}
+
 function matchesCustomRule(row: UnifiedFactRow, rule: FilterCondition): boolean {
-  const rawVal = (row as unknown as Record<string, string | number>)[rule.field];
+  const rawVal = (row as unknown as Record<string, string | number | undefined>)[rule.field];
   if (rawVal === undefined) return true;
   const numVal = typeof rawVal === 'number' ? rawVal : Number(rawVal);
   const targetNum = Number(rule.value);
@@ -463,13 +309,15 @@ function matchesCustomRule(row: UnifiedFactRow, rule: FilterCondition): boolean 
 }
 
 export function filterRows(filters: Partial<AnalyticsFilterState>): UnifiedFactRow[] {
+  if (DATASET.length === 0) return [];
+
   const citySet = filters.cities?.length ? new Set(filters.cities) : null;
   const vertSet = filters.verticals?.length ? new Set(filters.verticals) : null;
   const monthSet = filters.months?.length ? new Set(filters.months) : null;
   const minLoss = filters.minLoss ?? null;
   const searchFsn = filters.searchFsn?.trim().toLowerCase() || '';
-  const dateFrom = filters.dateFrom || '';
-  const dateTo = filters.dateTo || '';
+  const dateFrom = filters.dateFrom && filters.dateFrom !== '2026-01-01' ? filters.dateFrom : '';
+  const dateTo = filters.dateTo && filters.dateTo !== '2026-12-31' ? filters.dateTo : '';
   const customRules = filters.customRules || [];
 
   const result: UnifiedFactRow[] = [];
@@ -481,13 +329,11 @@ export function filterRows(filters: Partial<AnalyticsFilterState>): UnifiedFactR
     if (minLoss !== null && r['Loss Value'] <= minLoss) continue;
     if (dateFrom && r.Date < dateFrom) continue;
     if (dateTo && r.Date > dateTo) continue;
-    if (
-      searchFsn &&
-      !r.FSN.toLowerCase().includes(searchFsn) &&
-      !r.Brand.toLowerCase().includes(searchFsn) &&
-      !r.City.toLowerCase().includes(searchFsn)
-    ) {
-      continue;
+    if (searchFsn) {
+      const matchAny = Object.entries(r).some(
+        ([k, v]) => !k.startsWith('_') && String(v ?? '').toLowerCase().includes(searchFsn)
+      );
+      if (!matchAny) continue;
     }
     let ok = true;
     for (let j = 0; j < customRules.length; j++) {
@@ -502,7 +348,9 @@ export function filterRows(filters: Partial<AnalyticsFilterState>): UnifiedFactR
 }
 
 export function getCascadingOptions(filters: Partial<AnalyticsFilterState>): CascadingOptions {
-  // Cascading facets: cities filtered by verticals/months, verticals filtered by cities/months, etc.
+  if (DATASET.length === 0) {
+    return { cities: [], verticals: [], months: [], brands: [] };
+  }
   const cityRows = filterRows({ ...filters, cities: [] });
   const vertRows = filterRows({ ...filters, verticals: [] });
   const monthRows = filterRows({ ...filters, months: [] });
@@ -519,9 +367,22 @@ export function getCascadingOptions(filters: Partial<AnalyticsFilterState>): Cas
 export function computeKpis(filters: Partial<AnalyticsFilterState>): KpiSummary {
   const t0 = performance.now();
   const rows = filterRows(filters);
-  const scale = filters.scaleMultiplier && filters.scaleMultiplier > 0 ? filters.scaleMultiplier : 1;
-  // Virtual partition factor represents the underlying 5M-50M Power BI Parquet partition scale
-  const partitionFactor = Math.round((5_000_000 / 60_000) * scale);
+
+  if (rows.length === 0) {
+    return {
+      totalLoss: 0,
+      totalRecovery: 0,
+      netImpact: 0,
+      lossPct: 0,
+      recoveryPct: 0,
+      totalRecords: 0,
+      virtualScaleRecords: 0,
+      salesValue: 0,
+      units: 0,
+      queryTimeMs: Number((performance.now() - t0).toFixed(2)),
+      engineMode: 'Columnar Arrow + DuckDB-WASM',
+    };
+  }
 
   let totalLoss = 0;
   let totalRecovery = 0;
@@ -547,7 +408,7 @@ export function computeKpis(filters: Partial<AnalyticsFilterState>): KpiSummary 
     lossPct: Number(lossPct.toFixed(2)),
     recoveryPct: Number(recoveryPct.toFixed(2)),
     totalRecords: rows.length,
-    virtualScaleRecords: rows.length * partitionFactor,
+    virtualScaleRecords: rows.length,
     salesValue,
     units,
     queryTimeMs: Number((performance.now() - t0).toFixed(2)),
@@ -557,6 +418,18 @@ export function computeKpis(filters: Partial<AnalyticsFilterState>): KpiSummary 
 
 export function computeCharts(filters: Partial<AnalyticsFilterState>): ChartPayloads {
   const rows = filterRows(filters);
+
+  if (rows.length === 0) {
+    return {
+      byCity: [],
+      byMonth: [],
+      byVertical: [],
+      heatmap: [],
+      waterfall: [],
+      treemap: [],
+      sankey: { nodes: [], links: [] },
+    };
+  }
 
   const cityMap = new Map<string, { lossValue: number; recoveryValue: number; salesValue: number; units: number }>();
   const monthMap = new Map<string, { lossValue: number; recoveryValue: number; salesValue: number }>();
@@ -624,16 +497,13 @@ export function computeCharts(filters: Partial<AnalyticsFilterState>): ChartPayl
     }))
     .sort((a, b) => b.lossValue - a.lossValue);
 
-  const byMonth = MONTHS.filter((m) => monthMap.has(m)).map((month) => {
-    const d = monthMap.get(month)!;
-    return {
-      month,
-      lossValue: d.lossValue,
-      recoveryValue: d.recoveryValue,
-      netImpact: d.recoveryValue - d.lossValue,
-      lossPct: d.salesValue > 0 ? Number(((d.lossValue / d.salesValue) * 100).toFixed(2)) : 0,
-    };
-  });
+  const byMonth = Array.from(monthMap.entries()).map(([month, d]) => ({
+    month,
+    lossValue: d.lossValue,
+    recoveryValue: d.recoveryValue,
+    netImpact: d.recoveryValue - d.lossValue,
+    lossPct: d.salesValue > 0 ? Number(((d.lossValue / d.salesValue) * 100).toFixed(2)) : 0,
+  }));
 
   const byVertical = Array.from(vertMap.entries())
     .map(([vertical, d]) => ({
@@ -704,6 +574,19 @@ export function computePivot(
   const t0 = performance.now();
   const rows = filterRows(filters);
 
+  if (rows.length === 0) {
+    return {
+      rowField,
+      colField,
+      valueField,
+      columns: [],
+      rows: [],
+      columnTotals: {},
+      grandTotal: 0,
+      queryTimeMs: Number((performance.now() - t0).toFixed(2)),
+    };
+  }
+
   const colSet = new Set<string>();
   const rowMap = new Map<
     string,
@@ -716,7 +599,7 @@ export function computePivot(
 
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    const rec = r as unknown as Record<string, string | number>;
+    const rec = r as unknown as Record<string, string | number | undefined>;
     const rKey = String(rec[rowField] ?? 'Other');
     const cKey = String(rec[colField] ?? 'Other');
     const val = Number(rec[valueField] ?? 0);
@@ -808,8 +691,19 @@ export function queryGridPage(params: {
 }): GridPageResponse {
   const t0 = performance.now();
   const filtered = filterRows(params.filters);
-  const scale = params.filters.scaleMultiplier && params.filters.scaleMultiplier > 0 ? params.filters.scaleMultiplier : 1;
-  const partitionFactor = Math.round((5_000_000 / 60_000) * scale);
+  const daxQuery = generateDaxQuery(params.selectedColumns || [], params.filters, params.joins, params.pageSize || 100);
+
+  if (filtered.length === 0) {
+    return {
+      rows: [],
+      totalRows: 0,
+      virtualScaleRows: 0,
+      page: 1,
+      pageSize: params.pageSize || 100,
+      queryTimeMs: Number((performance.now() - t0).toFixed(2)),
+      daxQuery,
+    };
+  }
 
   const compiledFormulas = (params.formulas || [])
     .filter((f) => f.expression.trim().length > 0)
@@ -819,22 +713,20 @@ export function queryGridPage(params: {
     }))
     .filter((f) => f.compiled.valid);
 
-  // Project and evaluate formulas
   const page = Math.max(1, params.page || 1);
   const pageSize = Math.min(500, Math.max(20, params.pageSize || 100));
 
-  const sortBy = params.sortBy || 'Loss Value';
+  const sortBy = params.sortBy || activeSourceColumns[0]?.name || 'Loss Value';
   const sortDir = params.sortDir === 'asc' ? 1 : -1;
 
-  // Check if sorting by calculated field or native field
   const calcSorter = compiledFormulas.find((f) => f.spec.name === sortBy);
   const sorted = [...filtered].sort((a, b) => {
     const va = calcSorter
       ? calcSorter.compiled.evaluate(a as unknown as Record<string, string | number>)
-      : (a as unknown as Record<string, string | number>)[sortBy];
+      : (a as unknown as Record<string, string | number | undefined>)[sortBy];
     const vb = calcSorter
       ? calcSorter.compiled.evaluate(b as unknown as Record<string, string | number>)
-      : (b as unknown as Record<string, string | number>)[sortBy];
+      : (b as unknown as Record<string, string | number | undefined>)[sortBy];
 
     if (typeof va === 'number' && typeof vb === 'number') {
       return (va - vb) * sortDir;
@@ -855,8 +747,14 @@ export function queryGridPage(params: {
       for (const c of cols) {
         out[c.alias] = raw[c.columnName] ?? '';
       }
+    } else if (activeSourceColumns.length > 0) {
+      for (const sc of activeSourceColumns) {
+        out[sc.name] = raw[sc.name] ?? '';
+      }
     } else {
-      Object.assign(out, raw);
+      for (const [k, v] of Object.entries(raw)) {
+        if (!k.startsWith('_')) out[k] = v;
+      }
     }
 
     for (const cf of compiledFormulas) {
@@ -866,12 +764,10 @@ export function queryGridPage(params: {
     return out;
   });
 
-  const daxQuery = generateDaxQuery(params.selectedColumns || [], params.filters, params.joins, pageSize);
-
   return {
     rows: projectedRows,
     totalRows: filtered.length,
-    virtualScaleRows: filtered.length * partitionFactor,
+    virtualScaleRows: filtered.length,
     page,
     pageSize,
     queryTimeMs: Number((performance.now() - t0).toFixed(2)),
@@ -937,6 +833,11 @@ export function buildArrowIpcBuffer(filters: Partial<AnalyticsFilterState>, limi
 }
 
 export function computeDeterministicInsights(filters: Partial<AnalyticsFilterState>): AiInsightCard[] {
+  const rows = filterRows(filters);
+  if (rows.length === 0) {
+    return [];
+  }
+
   const charts = computeCharts(filters);
   const kpis = computeKpis(filters);
   const topVert = charts.byVertical[0];
@@ -948,9 +849,8 @@ export function computeDeterministicInsights(filters: Partial<AnalyticsFilterSta
   const momDelta =
     lastMonth && prevMonth && prevMonth.lossValue > 0
       ? Number((((lastMonth.lossValue - prevMonth.lossValue) / prevMonth.lossValue) * 100).toFixed(1))
-      : 14.2;
+      : 0;
 
-  const rows = filterRows(filters);
   const fsnAgg = new Map<string, number>();
   for (const r of rows) {
     fsnAgg.set(r.FSN, (fsnAgg.get(r.FSN) || 0) + r['Loss Value']);
@@ -966,51 +866,50 @@ export function computeDeterministicInsights(filters: Partial<AnalyticsFilterSta
     cards.push({
       id: 'ins-vertical-share',
       title: `${topVert.vertical} dominates total loss exposure`,
-      summary: `${topVert.vertical} contributes ${topVert.sharePct}% of total gross loss across ${rows.length.toLocaleString()} active ledger rows.`,
+      summary: `${topVert.vertical} contributes ${topVert.sharePct}% of total gross loss across ${rows.length.toLocaleString()} active rows.`,
       metricValue: `${topVert.sharePct}% share`,
       deltaText: `₹${(topVert.lossValue / 1e7).toFixed(2)} Cr exposure`,
       severity: 'high',
       category: 'Vertical Concentration',
-      recommendedAction: `Audit top ${topVert.vertical} FSN packaging & transit claims`,
+      recommendedAction: `Audit top ${topVert.vertical} records in Grid view`,
     });
   }
 
-  cards.push({
-    id: 'ins-mom-velocity',
-    title: `Month-over-month loss velocity ${momDelta >= 0 ? 'increased' : 'decreased'} ${Math.abs(momDelta)}%`,
-    summary:
-      lastMonth && prevMonth
-        ? `${lastMonth.month} recorded ₹${(lastMonth.lossValue / 1e7).toFixed(2)} Cr vs ₹${(prevMonth.lossValue / 1e7).toFixed(2)} Cr in ${prevMonth.month}.`
-        : 'Seasonal demand surge shifting fulfillment center damage ratios.',
-    metricValue: `${momDelta >= 0 ? '+' : ''}${momDelta}% MoM`,
-    deltaText: lastMonth ? `${lastMonth.month} peak` : 'Trend alert',
-    severity: momDelta > 5 ? 'high' : 'positive',
-    category: 'Temporal Velocity',
-    recommendedAction: 'Trigger hub-level SLA audit for high-velocity lanes',
-  });
+  if (lastMonth && prevMonth) {
+    cards.push({
+      id: 'ins-mom-velocity',
+      title: `Period-over-period loss velocity ${momDelta >= 0 ? 'increased' : 'decreased'} ${Math.abs(momDelta)}%`,
+      summary: `${lastMonth.month} recorded ₹${(lastMonth.lossValue / 1e7).toFixed(2)} Cr vs ₹${(prevMonth.lossValue / 1e7).toFixed(2)} Cr in ${prevMonth.month}.`,
+      metricValue: `${momDelta >= 0 ? '+' : ''}${momDelta}%`,
+      deltaText: `${lastMonth.month} latest`,
+      severity: momDelta > 5 ? 'high' : 'positive',
+      category: 'Temporal Velocity',
+      recommendedAction: 'Compare period trends in Pivot Matrix',
+    });
+  }
 
   if (topCity) {
     cards.push({
       id: 'ins-top10-fsn',
-      title: `Top 10 FSNs & ${topCity.city} hub concentration`,
-      summary: `Top 10 FSNs account for ${top10Pct}% of filtered loss, led by ${topFsns[0]?.[0] ?? 'FSN-ELC-1001'}. ${topCity.city} leads regional volume.`,
+      title: `Top 10 items & ${topCity.city} concentration`,
+      summary: `Top 10 items account for ${top10Pct}% of filtered loss, led by ${topFsns[0]?.[0] ?? 'top SKU'}. ${topCity.city} leads regional volume.`,
       metricValue: `${top10Pct}% in Top 10`,
       deltaText: `${topCity.city} · ₹${(topCity.lossValue / 1e7).toFixed(2)} Cr`,
       severity: 'medium',
-      category: 'SKU Pareto',
-      recommendedAction: 'Pin top 10 FSNs in AG Grid for vendor debit recovery',
+      category: 'Item Pareto',
+      recommendedAction: 'Review top contributors in AG Grid',
     });
   }
 
   cards.push({
     id: 'ins-recovery-efficiency',
-    title: `Combined SR & Salvage recovery offsets ${kpis.recoveryPct}% of gross loss`,
-    summary: `Total recovery reached ₹${(kpis.totalRecovery / 1e7).toFixed(2)} Cr, trimming net impact to ₹${(Math.abs(kpis.netImpact) / 1e7).toFixed(2)} Cr.`,
+    title: `Combined recovery offsets ${kpis.recoveryPct}% of gross loss`,
+    summary: `Total recovery reached ₹${(kpis.totalRecovery / 1e7).toFixed(2)} Cr against ₹${(kpis.totalLoss / 1e7).toFixed(2)} Cr gross loss.`,
     metricValue: `${kpis.recoveryPct}% recovered`,
     deltaText: `Loss rate ${kpis.lossPct}% of sales`,
     severity: kpis.recoveryPct >= 35 ? 'positive' : 'medium',
     category: 'Recovery Yield',
-    recommendedAction: 'Accelerate disputed claim settlements in Recovery Model',
+    recommendedAction: 'Track net impact in Waterfall analysis',
   });
 
   return cards;

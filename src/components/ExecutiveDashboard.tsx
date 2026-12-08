@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { ArrowDownRight, ArrowUpRight, Sparkles, Send, RefreshCw } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, Database, RefreshCw, Send, Sparkles, Upload } from 'lucide-react';
 import { askAiQuestion, fetchAnalyticsSummary, fetchGeminiInsights } from '../lib/apiClient';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
+import { ClearDataButton } from './ClearDataButton';
 import { EChartPanel } from './EChartPanel';
 import { FilterBar } from './FilterBar';
 import type { AiInsightCard } from '../types/analytics';
@@ -18,6 +19,8 @@ export function ExecutiveDashboard() {
   const filters = useAnalyticsStore((s) => s.filters);
   const updateFilters = useAnalyticsStore((s) => s.updateFilters);
   const theme = useAnalyticsStore((s) => s.theme);
+  const setPowerBiModalOpen = useAnalyticsStore((s) => s.setPowerBiModalOpen);
+  const setActiveSection = useAnalyticsStore((s) => s.setActiveSection);
 
   const [nlQuestion, setNlQuestion] = useState('');
   const [aiInsightsOverride, setAiInsightsOverride] = useState<{ cards: AiInsightCard[]; source: string } | null>(null);
@@ -59,7 +62,7 @@ export function ExecutiveDashboard() {
         axisLabel: {
           color: axisColor,
           fontSize: 11,
-          formatter: (v: number) => `₹${(v / 1e7).toFixed(0)}Cr`,
+          formatter: (v: number) => (v >= 1e7 ? `₹${(v / 1e7).toFixed(0)}Cr` : `₹${Math.round(v / 1000)}k`),
         },
         splitLine: { lineStyle: { color: splitLineColor } },
       },
@@ -96,7 +99,11 @@ export function ExecutiveDashboard() {
       yAxis: [
         {
           type: 'value',
-          axisLabel: { color: axisColor, fontSize: 11, formatter: (v: number) => `₹${(v / 1e7).toFixed(0)}Cr` },
+          axisLabel: {
+            color: axisColor,
+            fontSize: 11,
+            formatter: (v: number) => (v >= 1e7 ? `₹${(v / 1e7).toFixed(0)}Cr` : `₹${Math.round(v / 1000)}k`),
+          },
           splitLine: { lineStyle: { color: splitLineColor } },
         },
         {
@@ -179,7 +186,11 @@ export function ExecutiveDashboard() {
       },
       yAxis: {
         type: 'value',
-        axisLabel: { color: axisColor, fontSize: 11, formatter: (v: number) => `₹${(v / 1e7).toFixed(0)}Cr` },
+        axisLabel: {
+          color: axisColor,
+          fontSize: 11,
+          formatter: (v: number) => (v >= 1e7 ? `₹${(v / 1e7).toFixed(0)}Cr` : `₹${Math.round(v / 1000)}k`),
+        },
         splitLine: { lineStyle: { color: splitLineColor } },
       },
       series: [
@@ -314,9 +325,47 @@ export function ExecutiveDashboard() {
     askMutation.mutate(nlQuestion.trim());
   };
 
+  if (!isLoading && kpis && kpis.totalRecords === 0) {
+    return (
+      <div className="space-y-6">
+        <section className="border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
+          <div className="mx-auto max-w-lg space-y-4">
+            <h1 className="font-display text-xl font-semibold text-slate-900 dark:text-white">
+              No dataset loaded in workspace
+            </h1>
+            <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+              Connect your Microsoft Power BI Service workspace or import a CSV, Excel, or JSON file to populate executive KPIs, charts, pivot tables, and formula analysis.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPowerBiModalOpen(true)}
+                className="flex h-10 items-center gap-2 whitespace-nowrap bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700"
+              >
+                <Database className="h-4 w-4" />
+                <span>Get Data from Power BI Service</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('models')}
+                className="flex h-10 items-center gap-2 whitespace-nowrap border border-slate-200 bg-white px-5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <Upload className="h-4 w-4" />
+                <span>Import CSV / Excel File</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
-      <FilterBar cascading={data?.cascading} />
+      <FilterBar
+        cascading={data?.cascading}
+        rightActions={<ClearDataButton onCleared={() => setAiInsightsOverride(null)} />}
+      />
 
       {error && (
         <div className="border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
@@ -368,8 +417,8 @@ export function ExecutiveDashboard() {
               },
               {
                 label: 'Total Records',
-                value: `${(kpis.virtualScaleRecords / 1_000_000).toFixed(2)}M`,
-                meta: `${kpis.totalRecords.toLocaleString()} sliced · ${kpis.queryTimeMs} ms`,
+                value: kpis.totalRecords.toLocaleString('en-IN'),
+                meta: `Query time · ${kpis.queryTimeMs} ms`,
                 tone: 'text-sky-700 dark:text-sky-400',
                 Icon: ArrowUpRight,
               },
@@ -398,7 +447,7 @@ export function ExecutiveDashboard() {
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">Executive AI Insights & Natural Language Query</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Automated variance detection across joined semantic models · {aiInsightsOverride?.source === 'gemini' ? 'Gemini synthesized' : 'Statistical columnar scan'}
+              Automated variance detection across active dataset · {aiInsightsOverride?.source === 'gemini' ? 'Gemini synthesized' : 'Statistical scan'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -407,7 +456,7 @@ export function ExecutiveDashboard() {
                 type="text"
                 value={nlQuestion}
                 onChange={(e) => setNlQuestion(e.target.value)}
-                placeholder="Ask e.g. Focus on Bangalore Electronics > 100k..."
+                placeholder="Ask a question about your loaded data..."
                 className="h-9 w-72 border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 outline-none focus:border-sky-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
               <button
@@ -487,7 +536,7 @@ export function ExecutiveDashboard() {
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Regional Loss vs Recovery (Click bar to filter)</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Cross-model city aggregation</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">City-level aggregation</p>
             </div>
           </div>
           <EChartPanel
@@ -504,8 +553,8 @@ export function ExecutiveDashboard() {
 
         <div className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Monthly Loss Velocity & Loss % Trend</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Dual-axis temporal tracking across 12 months</p>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Period Loss Velocity & Loss % Trend</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Dual-axis temporal tracking</p>
           </div>
           <EChartPanel option={lineOption} height={290} />
         </div>
@@ -546,7 +595,7 @@ export function ExecutiveDashboard() {
         <div className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">City × Vertical Loss Heat Map</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Hotspot concentration across regional fulfillment corridors</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Concentration across regions and categories</p>
           </div>
           <EChartPanel option={heatmapOption} height={320} />
         </div>
@@ -554,7 +603,7 @@ export function ExecutiveDashboard() {
         <div className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Vertical → Brand Exposure Treemap</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Click any vertical block to zoom into brand exposure</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Click any block to zoom</p>
           </div>
           <EChartPanel option={treemapOption} height={320} />
         </div>
@@ -564,7 +613,7 @@ export function ExecutiveDashboard() {
       <div className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-3">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white">End-to-End Loss & Recovery Sankey Flow</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">Vertical → Disposal Root Cause → Recovery Settlement Channel</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Vertical → Root Cause → Recovery Channel</p>
         </div>
         <EChartPanel option={sankeyOption} height={340} />
       </div>

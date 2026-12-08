@@ -224,6 +224,7 @@ export interface AuthUser {
   tenantId: string;
   allowedModels: string[];
   authMethod: 'entra-id' | 'enterprise-sso';
+  isPrimary?: boolean;
 }
 
 export interface AuditLogEntry {

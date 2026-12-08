@@ -21,13 +21,17 @@ export async function generateAiInsightsWithGemini(filters: Partial<AnalyticsFil
   insights: AiInsightCard[];
   source: 'gemini' | 'statistical';
 }> {
+  const kpis = computeKpis(filters);
+  if (kpis.totalRecords === 0) {
+    return { insights: [], source: 'statistical' };
+  }
+
   const statistical = computeDeterministicInsights(filters);
   const ai = getGeminiClient();
   if (!ai) {
     return { insights: statistical, source: 'statistical' };
   }
 
-  const kpis = computeKpis(filters);
   const charts = computeCharts(filters);
 
   const contextPayload = {
@@ -97,6 +101,13 @@ export async function askNaturalLanguageAnalytics(
   source: 'gemini' | 'statistical';
 }> {
   const kpis = computeKpis(filters);
+  if (kpis.totalRecords === 0) {
+    return {
+      source: 'statistical',
+      answer: 'No dataset is currently loaded. Connect Power BI Service or import a CSV/Excel file first.',
+    };
+  }
+
   const charts = computeCharts(filters);
   const ai = getGeminiClient();
 
@@ -105,7 +116,7 @@ export async function askNaturalLanguageAnalytics(
     const topVert = charts.byVertical[0];
     return {
       source: 'statistical',
-      answer: `Based on ${kpis.totalRecords.toLocaleString()} active rows (${kpis.virtualScaleRecords.toLocaleString()} partitioned), Total Loss is ₹${(kpis.totalLoss / 1e7).toFixed(2)} Cr with ${kpis.recoveryPct}% recovery. ${topVert?.vertical ?? 'Electronics'} leads vertical exposure (${topVert?.sharePct ?? 0}%) and ${topCity?.city ?? 'Bangalore'} is the highest-loss hub.`,
+      answer: `Based on ${kpis.totalRecords.toLocaleString()} active rows, Total Loss is ₹${(kpis.totalLoss / 1e7).toFixed(2)} Cr with ${kpis.recoveryPct}% recovery. ${topVert?.vertical ?? 'Top vertical'} leads exposure (${topVert?.sharePct ?? 0}%) and ${topCity?.city ?? 'primary region'} has the highest volume.`,
     };
   }
 

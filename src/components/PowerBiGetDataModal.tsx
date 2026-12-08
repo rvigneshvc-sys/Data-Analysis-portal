@@ -152,6 +152,8 @@ export function PowerBiGetDataModal({ open, onClose }: PowerBiGetDataModalProps)
     },
   });
 
+  const setSelectedModels = useAnalyticsStore((s) => s.setSelectedModels);
+  const selectedModels = useAnalyticsStore((s) => s.selectedModels);
   const pullMutation = useMutation({
     mutationFn: () =>
       pullPowerBiServiceData({
@@ -167,6 +169,7 @@ export function PowerBiGetDataModal({ open, onClose }: PowerBiGetDataModalProps)
       }),
     onSuccess: (res) => {
       setPullError(null);
+      setSelectedModels(loadMode === 'append' ? Array.from(new Set([...selectedModels, res.modelId])) : [res.modelId]);
       if (res.sourceColumns.length > 0) {
         const newCols: SelectedColumnSpec[] = res.sourceColumns.map((sc, idx) => ({
           id: `pbi-col-${idx}`,

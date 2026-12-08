@@ -1,35 +1,43 @@
 import 'dotenv/config';
 import express from 'express';
 import {
+  addDirectoryUser,
   attachAuthUser,
+  clearAuditLogs,
   getAuditLogs,
   getDirectoryUsers,
   recordAuditLog,
+  removeDirectoryUser,
   requireAuth,
   requireRole,
   signSessionToken,
+  updateDirectoryUserRole,
   type AuthedRequest,
 } from './auth.ts';
 import {
   buildArrowIpcBuffer,
+  clearAllDatasets,
   computeCharts,
   computeDeterministicInsights,
   computeKpis,
   computePivot,
+  deleteSavedView,
   getCascadingOptions,
   getDatasetStatus,
   getSavedViews,
   ingestUploadedDataset,
   queryGridPage,
-  resetToBenchmarkDataset,
+  removeDatasetByModel,
   upsertSavedView,
 } from './dataEngine.ts';
 import { compileFormula } from './formulaEvaluator.ts';
 import {
+  clearAllSemanticModels,
   executeLivePowerBiDax,
   generateDaxQuery,
   getAllSemanticModels,
   registerCustomSemanticModel,
+  removeSemanticModel,
 } from './powerbi.ts';
 import {
   buildExcelStyleDax,
@@ -45,6 +53,7 @@ import {
 } from './powerbiDelegated.ts';
 import {
   createMailSchedule,
+  deleteMailSchedule,
   dispatchScheduleNow,
   getMailSchedules,
   toggleMailSchedule,
@@ -62,6 +71,12 @@ export function createApp() {
   const app = express();
 
   app.use(express.json({ limit: '15mb' }));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
   app.use(attachAuthUser);
 
   // Healthcheck for Docker, Vercel & Cloud Run
@@ -105,12 +120,81 @@ export function createApp() {
     res.json({ user: req.user });
   });
 
+  app.post('/api/auth/users', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+    try {
+      const { name, email, role } = (req.body || {}) as {
+        name?: string;
+        email?: string;
+        role?: 'Admin' | 'Executive' | 'Analyst' | 'Viewer';
+      };
+      const created = addDirectoryUser({
+        name: String(name || ''),
+        email: String(email || ''),
+        role: role || 'Admin',
+      });
+      recordAuditLog({
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        action: 'USER_ADDED',
+        resource: created.email,
+        details: `Added ${created.name} with role ${created.role}`,
+        status: 'SUCCESS',
+      });
+      res.status(201).json({ user: created });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add user' });
+    }
+  });
+
+  app.patch('/api/auth/users/:id/role', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+    try {
+      const targetId = String(req.params.id);
+      const { role } = (req.body || {}) as { role?: 'Admin' | 'Executive' | 'Analyst' | 'Viewer' };
+      const updated = updateDirectoryUserRole(targetId, role || 'Viewer');
+      recordAuditLog({
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        action: 'USER_ROLE_UPDATED',
+        resource: updated.email,
+        details: `Updated role for ${updated.name} to ${updated.role}`,
+        status: 'SUCCESS',
+      });
+      res.json({ user: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update user role' });
+    }
+  });
+
+  app.delete('/api/auth/users/:id', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+    try {
+      const targetId = String(req.params.id);
+      const target = getDirectoryUsers().find((u) => u.id === targetId);
+      const removed = removeDirectoryUser(targetId, req.user!.id);
+      if (!removed) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+      recordAuditLog({
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        action: 'USER_REMOVED',
+        resource: target?.email || targetId,
+        details: `Removed user ${target?.name || targetId} from directory`,
+        status: 'SUCCESS',
+      });
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to remove user' });
+    }
+  });
+
   // Power BI & Local Semantic Models & DAX Execution
   app.get('/api/powerbi/models', requireAuth, (req: AuthedRequest, res) => {
-    const allowed = new Set(req.user!.allowedModels);
+    const allowed = req.user!.allowedModels;
+    const hasWildcard = allowed.includes('*');
     const models = getAllSemanticModels().map((m) => ({
       ...m,
-      hasAccess: allowed.has(m.id) || ((m.id.startsWith('local-upload-') || m.id.startsWith('pbi-service-')) && req.user!.role !== 'Viewer'),
+      hasAccess: hasWildcard || allowed.includes(m.id),
     }));
     res.json({ models, datasetStatus: getDatasetStatus() });
   });
@@ -133,28 +217,33 @@ export function createApp() {
     }
 
     const cleanName = datasetName.trim().slice(0, 80);
+    const modelId = `local-upload-${Date.now()}`;
+    if (mode !== 'append') {
+      clearAllSemanticModels();
+    }
+
     const ingested = ingestUploadedDataset({
+      modelId,
       datasetName: cleanName,
       rows,
       mode: mode === 'append' ? 'append' : 'replace',
     });
 
-    const modelId = `local-upload-${Date.now()}`;
     registerCustomSemanticModel({
       id: modelId,
       name: cleanName,
       workspaceId: 'local-duckdb-workspace',
       datasetId: modelId,
-      description: `Imported CSV/Excel dataset (${rows.length.toLocaleString()} source rows, zero Azure dependency).`,
+      description: `Imported file (${rows.length.toLocaleString()} source rows).`,
       refreshStatus: 'Cached',
       lastRefreshed: new Date().toISOString(),
-      estimatedRows: ingested.rowCount,
+      estimatedRows: rows.length,
       connectionMode: 'parquet-cache',
       tables: [
         {
           id: `tbl-${modelId}`,
           name: cleanName,
-          rowCount: ingested.rowCount,
+          rowCount: rows.length,
           columns: ingested.sourceColumns.map((c) => ({
             name: c.name,
             dataType: c.dataType,
@@ -162,21 +251,10 @@ export function createApp() {
             tableName: cleanName,
             modelId,
           })),
-          measures: [
-            { name: 'Total Loss', daxExpression: `SUM('${cleanName}'[Loss Value])`, dataType: 'number', format: 'currency' },
-          ],
+          measures: [],
         },
       ],
-      relationships: [
-        {
-          fromTable: cleanName,
-          fromColumn: 'FSN',
-          toTable: 'Loss Summary',
-          toColumn: 'FSN',
-          cardinality: 'ManyToOne',
-          crossFilterDirection: 'Both',
-        },
-      ],
+      relationships: [],
     });
 
     recordAuditLog({
@@ -184,7 +262,7 @@ export function createApp() {
       actorRole: req.user!.role,
       action: 'DATASET_UPLOAD',
       resource: cleanName,
-      details: `Ingested ${rows.length.toLocaleString()} rows (${mode || 'replace'}) into local columnar engine`,
+      details: `Ingested ${rows.length.toLocaleString()} rows (${mode || 'replace'})`,
       status: 'SUCCESS',
     });
 
@@ -194,17 +272,41 @@ export function createApp() {
     });
   });
 
-  app.post('/api/datasets/reset', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
-    const reset = resetToBenchmarkDataset();
+  const handleClearDatasets = (req: AuthedRequest, res: express.Response) => {
+    const cleared = clearAllDatasets();
+    clearAllSemanticModels();
     recordAuditLog({
       actorEmail: req.user!.email,
       actorRole: req.user!.role,
-      action: 'DATASET_RESET',
-      resource: 'Built-in Multi-Model Cache',
-      details: `Restored ${reset.rowCount.toLocaleString()} indexed benchmark rows`,
+      action: 'DATASET_CLEARED',
+      resource: 'All Datasets & Models',
+      details: 'Cleared all active rows, semantic models, and saved views',
       status: 'SUCCESS',
     });
-    res.json(reset);
+    res.json(cleared);
+  };
+
+  app.post('/api/datasets/clear', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), handleClearDatasets);
+  app.delete('/api/datasets', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), handleClearDatasets);
+
+  app.delete('/api/datasets/models/:modelId', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
+    const modelId = String(req.params.modelId);
+    const prevRowCount = getDatasetStatus().rowCount;
+    const removedModel = removeSemanticModel(modelId);
+    const remaining = removeDatasetByModel(modelId);
+    if (!removedModel && remaining.rowCount === prevRowCount) {
+      res.status(404).json({ error: 'Model not found' });
+      return;
+    }
+    recordAuditLog({
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'MODEL_REMOVED',
+      resource: modelId,
+      details: `Removed model and purged its rows (${remaining.rowCount.toLocaleString()} rows remaining)`,
+      status: 'SUCCESS',
+    });
+    res.json({ removed: true, ...remaining });
   });
 
   // Excel-style Power BI Service Delegated Connector (No Azure Portal / App Registration required)
@@ -346,13 +448,18 @@ export function createApp() {
       }
 
       const cleanName = (datasetName || tableName || 'Power BI Dataset').slice(0, 80);
+      const modelId = `pbi-service-${datasetId.slice(0, 12)}`;
+      if (mode !== 'append') {
+        clearAllSemanticModels();
+      }
+
       const ingested = ingestUploadedDataset({
+        modelId,
         datasetName: cleanName,
         rows,
         mode: mode === 'append' ? 'append' : 'replace',
       });
 
-      const modelId = `pbi-service-${datasetId.slice(0, 12)}`;
       registerCustomSemanticModel({
         id: modelId,
         name: cleanName,
@@ -361,13 +468,13 @@ export function createApp() {
         description: `Live pull from Power BI Service (${rows.length.toLocaleString()} rows).`,
         refreshStatus: 'Synced',
         lastRefreshed: new Date().toISOString(),
-        estimatedRows: ingested.rowCount,
+        estimatedRows: rows.length,
         connectionMode: 'powerbi-live',
         tables: [
           {
             id: `tbl-${modelId}`,
             name: tableName || cleanName,
-            rowCount: ingested.rowCount,
+            rowCount: rows.length,
             columns: ingested.sourceColumns.map((c) => ({
               name: c.name,
               dataType: c.dataType,
@@ -426,8 +533,9 @@ export function createApp() {
         customDax?: string;
       };
 
-      const targetModelId = modelId || 'loss-summary-model';
-      if (!req.user!.allowedModels.includes(targetModelId)) {
+      const targetModelId = modelId || getAllSemanticModels()[0]?.id || 'workspace-dataset';
+      const allowed = req.user!.allowedModels;
+      if (!allowed.includes('*') && !allowed.includes(targetModelId)) {
         recordAuditLog({
           actorEmail: req.user!.email,
           actorRole: req.user!.role,
@@ -441,7 +549,7 @@ export function createApp() {
       }
 
       const dax = customDax?.trim() || generateDaxQuery(columns || [], filters, joins, 500);
-      const liveResult = await executeLivePowerBiDax(datasetId || 'ds-loss-summary-v4', dax);
+      const liveResult = await executeLivePowerBiDax(datasetId || targetModelId, dax);
       const gridFallback = queryGridPage({
         filters: filters || {},
         page: 1,
@@ -499,6 +607,24 @@ export function createApp() {
       status: 'SUCCESS',
     });
     res.json({ view: saved });
+  });
+
+  app.delete('/api/views/:id', requireAuth, requireRole(['Admin', 'Analyst', 'Executive']), (req: AuthedRequest, res) => {
+    const id = String(req.params.id);
+    const removed = deleteSavedView(id);
+    if (!removed) {
+      res.status(404).json({ error: 'View not found' });
+      return;
+    }
+    recordAuditLog({
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'VIEW_DELETED',
+      resource: id,
+      details: 'Deleted saved dataset view',
+      status: 'SUCCESS',
+    });
+    res.json({ deleted: true });
   });
 
   // Excel Formula Validation
@@ -649,6 +775,24 @@ export function createApp() {
     res.json({ schedule: updated });
   });
 
+  app.delete('/api/mailer/schedules/:id', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
+    const id = String(req.params.id);
+    const deleted = deleteMailSchedule(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Schedule not found' });
+      return;
+    }
+    recordAuditLog({
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'MAILER_DELETED',
+      resource: id,
+      details: 'Deleted report schedule',
+      status: 'SUCCESS',
+    });
+    res.json({ deleted: true });
+  });
+
   app.post('/api/mailer/schedules/:id/run', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     try {
       const result = await dispatchScheduleNow(String(req.params.id));
@@ -673,6 +817,24 @@ export function createApp() {
       return;
     }
     res.json({ logs: getAuditLogs() });
+  });
+
+  app.delete('/api/audit/logs', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (_req, res) => {
+    clearAuditLogs();
+    res.json({ cleared: true });
+  });
+
+  // Never allow unmatched /api/* requests to fall through to SPA index.html
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
+  });
+
+  // Global JSON error handler so server errors never return HTML
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (!res.headersSent) {
+      res.status(500).json({ error: message });
+    }
   });
 
   return app;

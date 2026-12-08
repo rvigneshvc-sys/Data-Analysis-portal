@@ -1,17 +1,14 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, FileSpreadsheet } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { fetchPivotMatrix } from '../lib/apiClient';
+import { fetchPivotMatrix, fetchSemanticModels } from '../lib/apiClient';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
+import { ClearDataButton } from './ClearDataButton';
 import { FilterBar } from './FilterBar';
 
-const ROW_DIMENSIONS = ['City', 'Vertical', 'Brand', 'Disposal Reason', 'Warehouse'];
-const COL_DIMENSIONS = ['Month', 'Vertical', 'Claim Status'];
-const VALUE_MEASURES = ['Loss Value', 'Recovery Value', 'SR Value', 'Salvage', 'Sales Value', 'Units'];
-
 function formatMetric(val: number, field: string): string {
-  if (field === 'Units') return Math.round(val).toLocaleString('en-IN');
+  if (/unit|qty|count/i.test(field)) return Math.round(val).toLocaleString('en-IN');
   if (Math.abs(val) >= 1e7) return `₹${(val / 1e7).toFixed(2)} Cr`;
   if (Math.abs(val) >= 1e5) return `₹${(val / 1e5).toFixed(1)} L`;
   return `₹${Math.round(val).toLocaleString('en-IN')}`;
@@ -19,15 +16,45 @@ function formatMetric(val: number, field: string): string {
 
 export function PivotWorkbench() {
   const filters = useAnalyticsStore((s) => s.filters);
+  const user = useAnalyticsStore((s) => s.user);
+  const setPowerBiModalOpen = useAnalyticsStore((s) => s.setPowerBiModalOpen);
+
   const [rowField, setRowField] = useState('City');
   const [colField, setColField] = useState('Month');
   const [valueField, setValueField] = useState('Loss Value');
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
 
+  const { data: modelsData } = useQuery({
+    queryKey: ['semantic-models', user?.id],
+    queryFn: fetchSemanticModels,
+    enabled: Boolean(user),
+  });
+
+  const sourceColumns = modelsData?.datasetStatus?.sourceColumns || [];
+  const hasDataset = (modelsData?.datasetStatus?.rowCount ?? 0) > 0;
+
+  const { textCols, numCols } = useMemo(() => {
+    const texts = sourceColumns.filter((c) => c.dataType !== 'number').map((c) => c.name);
+    const nums = sourceColumns.filter((c) => c.dataType === 'number').map((c) => c.name);
+    return {
+      textCols: texts.length > 0 ? texts : ['City', 'Vertical', 'Brand', 'Month'],
+      numCols: nums.length > 0 ? nums : ['Loss Value', 'Recovery Value', 'Sales Value', 'Units'],
+    };
+  }, [sourceColumns]);
+
+  useEffect(() => {
+    if (sourceColumns.length > 0) {
+      if (!textCols.includes(rowField)) setRowField(textCols[0] || 'City');
+      if (!textCols.includes(colField)) setColField(textCols[1] || textCols[0] || 'Month');
+      if (!numCols.includes(valueField)) setValueField(numCols[0] || 'Loss Value');
+    }
+  }, [sourceColumns, textCols, numCols, rowField, colField, valueField]);
+
   const { data, isLoading, isFetching } = useQuery({
     queryKey: ['pivot-matrix', filters, rowField, colField, valueField],
     queryFn: () => fetchPivotMatrix({ filters, rowField, colField, valueField }),
     placeholderData: (prev) => prev,
+    enabled: hasDataset,
   });
 
   const toggleExpand = (rowKey: string) => {
@@ -61,15 +88,16 @@ export function PivotWorkbench() {
 
   return (
     <div className="space-y-6">
-      <FilterBar />
+      <FilterBar rightActions={hasDataset ? <ClearDataButton /> : undefined} />
 
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4 dark:border-slate-800">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">Excel-Style Pivot & FSN Drill-Down Matrix</h2>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">Excel-Style Pivot & Drill-Down Matrix</h2>
             <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
-              Click any row header to drill down to top contributing FSN SKUs · {data ? `${data.queryTimeMs} ms` : 'Computing...'}
-              {isFetching ? ' · Refreshing' : ''}
+              {hasDataset
+                ? `Click any row header to drill down · ${data ? `${data.queryTimeMs} ms` : 'Computing...'}${isFetching ? ' · Refreshing' : ''}`
+                : 'Load a dataset to configure dynamic pivot rows, columns, and measures'}
             </p>
           </div>
 
@@ -82,9 +110,10 @@ export function PivotWorkbench() {
                   setRowField(e.target.value);
                   setExpandedRows({});
                 }}
-                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                disabled={!hasDataset}
+                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
-                {ROW_DIMENSIONS.map((d) => (
+                {textCols.map((d) => (
                   <option key={d} value={d}>{d}</option>
                 ))}
               </select>
@@ -95,9 +124,10 @@ export function PivotWorkbench() {
               <select
                 value={colField}
                 onChange={(e) => setColField(e.target.value)}
-                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                disabled={!hasDataset}
+                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
-                {COL_DIMENSIONS.map((d) => (
+                {textCols.map((d) => (
                   <option key={d} value={d}>{d}</option>
                 ))}
               </select>
@@ -108,9 +138,10 @@ export function PivotWorkbench() {
               <select
                 value={valueField}
                 onChange={(e) => setValueField(e.target.value)}
-                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                disabled={!hasDataset}
+                className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
-                {VALUE_MEASURES.map((m) => (
+                {numCols.map((m) => (
                   <option key={m} value={m}>{m}</option>
                 ))}
               </select>
@@ -118,8 +149,9 @@ export function PivotWorkbench() {
 
             <button
               type="button"
+              disabled={!hasDataset || !data?.rows.length}
               onClick={handleExportPivot}
-              className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700"
+              className="flex h-8 items-center gap-1.5 whitespace-nowrap bg-sky-600 px-3 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" />
               <span>Export Pivot</span>
@@ -128,8 +160,19 @@ export function PivotWorkbench() {
         </div>
 
         <div className="mt-4 overflow-x-auto border border-slate-200 dark:border-slate-800">
-          {isLoading && !data ? (
-            <div className="p-8 text-center text-sm text-slate-500">Computing cross-model pivot matrix...</div>
+          {!hasDataset ? (
+            <div className="flex h-56 flex-col items-center justify-center gap-3 bg-slate-50/70 p-6 text-center dark:bg-slate-950/50">
+              <p className="text-sm font-medium text-slate-700 dark:text-slate-300">No active dataset for pivot analysis</p>
+              <button
+                type="button"
+                onClick={() => setPowerBiModalOpen(true)}
+                className="h-9 bg-sky-600 px-4 text-xs font-medium text-white hover:bg-sky-700"
+              >
+                Get Data from Power BI
+              </button>
+            </div>
+          ) : isLoading && !data ? (
+            <div className="p-8 text-center text-sm text-slate-500">Computing pivot matrix...</div>
           ) : (
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
@@ -139,7 +182,7 @@ export function PivotWorkbench() {
                   </th>
                   {(data?.columns || []).map((col) => (
                     <th key={col} className="whitespace-nowrap px-3 py-2.5 text-right font-medium">
-                      {col.replace(' 2026', '')}
+                      {col}
                     </th>
                   ))}
                   <th className="whitespace-nowrap border-l border-slate-200 bg-slate-100 px-3 py-2.5 text-right font-semibold dark:border-slate-800 dark:bg-slate-900">
@@ -188,13 +231,13 @@ export function PivotWorkbench() {
                         <tr>
                           <td colSpan={(data?.columns.length || 0) + 2} className="bg-slate-50/80 p-3 dark:bg-slate-950/80">
                             <div className="mb-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                              Top FSN Drill-down for {row.rowKey}
+                              Top Item Drill-down for {row.rowKey}
                             </div>
                             <div className="overflow-x-auto border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
                               <table className="w-full text-left text-[11px] tabular-nums">
                                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
                                   <tr>
-                                    <th className="px-2.5 py-1.5">FSN</th>
+                                    <th className="px-2.5 py-1.5">FSN / Item</th>
                                     <th className="px-2.5 py-1.5">Vertical</th>
                                     <th className="px-2.5 py-1.5">Brand</th>
                                     <th className="px-2.5 py-1.5 text-right">Units</th>
