@@ -15,6 +15,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/:path*",
+      "destination": "/api/index?__path=:path*"
+    },
+    {
       "source": "/((?!api/|api$|assets/).*)",
       "destination": "/index.html"
     }
