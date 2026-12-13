@@ -27,16 +27,22 @@ function tokenize(expr: string): Token[] {
       continue;
     }
     if (ch === '[') {
-      const closeIdx = s.indexOf(']', i + 1);
-      if (closeIdx === -1) {
+      let depth = 1;
+      let j = i + 1;
+      while (j < s.length && depth > 0) {
+        if (s[j] === '[') depth++;
+        else if (s[j] === ']') depth--;
+        if (depth > 0) j++;
+      }
+      if (depth !== 0) {
         throw new Error('Unclosed column reference "["');
       }
-      const colName = s.slice(i + 1, closeIdx).trim();
+      const colName = s.slice(i + 1, j).trim();
       if (!colName) {
         throw new Error('Empty column reference "[]"');
       }
       tokens.push({ type: 'col', value: colName });
-      i = closeIdx + 1;
+      i = j + 1;
       continue;
     }
     if (/[0-9.]/.test(ch)) {
@@ -201,16 +207,24 @@ function parseTokens(tokens: Token[]): { ast: AstNode; dependencies: string[] } 
   return { ast, dependencies: Array.from(deps) };
 }
 
+function readColValue(row: Record<string, string | number>, colName: string): number {
+  let raw = row[colName];
+  if (raw === undefined) raw = row[`[${colName}]`];
+  if (raw === undefined && colName.startsWith('[') && colName.endsWith(']')) {
+    raw = row[colName.slice(1, -1)];
+  }
+  if (raw === undefined) return 0;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const n = Number(String(raw).replace(/[₹$,%\s]/g, ''));
+  return Number.isFinite(n) ? n : 0;
+}
+
 function evalAst(node: AstNode, row: Record<string, string | number>): number {
   switch (node.kind) {
     case 'num':
       return node.val;
-    case 'col': {
-      const raw = row[node.name];
-      if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
-      const n = Number(raw ?? 0);
-      return Number.isFinite(n) ? n : 0;
-    }
+    case 'col':
+      return readColValue(row, node.name);
     case 'unary': {
       const v = evalAst(node.arg, row);
       return node.op === '-' ? -v : v;
@@ -279,7 +293,12 @@ export function compileFormula(expression: string, availableColumns?: Set<string
     const tokens = tokenize(expression);
     const { ast, dependencies } = parseTokens(tokens);
     if (availableColumns) {
-      const missing = dependencies.filter((d) => !availableColumns.has(d));
+      const missing = dependencies.filter((d) => {
+        if (availableColumns.has(d)) return false;
+        if (availableColumns.has(`[${d}]`)) return false;
+        if (d.startsWith('[') && d.endsWith(']') && availableColumns.has(d.slice(1, -1))) return false;
+        return true;
+      });
       if (missing.length > 0) {
         return {
           valid: false,

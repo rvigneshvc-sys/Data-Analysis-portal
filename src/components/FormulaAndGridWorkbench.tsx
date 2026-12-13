@@ -90,6 +90,14 @@ function toneToClass(tone: FormatRuleTone): string {
   }
 }
 
+function extractInnerColKey(name: string): string {
+  const trimmed = name.trim();
+  const tableColMatch = trimmed.match(/^[^[\]]+\[([^\]]+)\]$/);
+  if (tableColMatch?.[1]) return tableColMatch[1].trim().toLowerCase();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) return trimmed.slice(1, -1).trim().toLowerCase();
+  return trimmed.toLowerCase();
+}
+
 function detectCommonJoinKeys(
   leftModel: SemanticModel | undefined,
   rightModel: SemanticModel | undefined
@@ -98,17 +106,19 @@ function detectCommonJoinKeys(
   const leftCols = leftModel.tables.flatMap((t) => t.columns);
   const rightCols = rightModel.tables.flatMap((t) => t.columns);
   const rightByLower = new Map(rightCols.map((c) => [c.name.trim().toLowerCase(), c]));
+  const rightByInner = new Map(rightCols.map((c) => [extractInnerColKey(c.name), c]));
 
-  const metricRegex = /^(loss|sales|revenue|gmv|nlc|units|qty|quantity|amount|recovery|salvage|disposal|stock|aging|sla|sr\b)/i;
+  const metricRegex = /^(loss|sales|revenue|gmv|nlc|units|qty|quantity|amount|recovery|salvage|disposal|stock|aging|sla|sr\b|sum|net_|all_|direct_)/i;
   const pairs: Array<{ leftKey: string; rightKey: string }> = [];
   const seen = new Set<string>();
 
   for (const lc of leftCols) {
     const low = lc.name.trim().toLowerCase();
-    const rc = rightByLower.get(low);
-    if (!rc || seen.has(low)) continue;
-    if (lc.dataType === 'number' || rc.dataType === 'number' || metricRegex.test(lc.name)) continue;
-    seen.add(low);
+    const inner = extractInnerColKey(lc.name);
+    const rc = rightByLower.get(low) || rightByInner.get(inner);
+    if (!rc || seen.has(inner)) continue;
+    if (lc.dataType === 'number' || rc.dataType === 'number' || metricRegex.test(inner)) continue;
+    seen.add(inner);
     pairs.push({ leftKey: lc.name, rightKey: rc.name });
   }
 
@@ -1084,8 +1094,8 @@ export function FormulaAndGridWorkbench() {
                   if (val === '__CLEAR__') {
                     setGroupByFields([]);
                   } else if (val === '__VERTICAL_BRAND__') {
-                    const vCol = availableColNames.find((c) => /^analytic_vertical$|^vertical$/i.test(c));
-                    const bCol = availableColNames.find((c) => /^brand$/i.test(c));
+                    const vCol = availableColNames.find((c) => /^analytic_vertical$|^vertical$/i.test(extractInnerColKey(c)));
+                    const bCol = availableColNames.find((c) => /^brand$/i.test(extractInnerColKey(c)));
                     setGroupByFields([vCol, bCol].filter((x): x is string => Boolean(x)));
                   } else if (val && !groupByFields.includes(val)) {
                     setGroupByFields((prev) => [...prev, val]);
@@ -1096,8 +1106,8 @@ export function FormulaAndGridWorkbench() {
                 className="h-8 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
                 <option value="">{groupByFields.length > 0 ? '+ Add Group Key...' : 'Detail Rows'}</option>
-                {availableColNames.some((c) => /^analytic_vertical$|^vertical$/i.test(c)) &&
-                  availableColNames.some((c) => /^brand$/i.test(c)) && (
+                {availableColNames.some((c) => /^analytic_vertical$|^vertical$/i.test(extractInnerColKey(c))) &&
+                  availableColNames.some((c) => /^brand$/i.test(extractInnerColKey(c))) && (
                     <option value="__VERTICAL_BRAND__">Combine by analytic_vertical + brand</option>
                   )}
                 {availableColNames

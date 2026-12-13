@@ -926,6 +926,13 @@ function mergeJoinedRows(
     for (const c of leftCols) {
       base[`${leftTablePrefix}.${c.name}`] = (left as Record<string, string | number | undefined>)[c.name];
     }
+    for (let i = 0; i < rightKeys.length; i++) {
+      const rk = rightKeys[i];
+      const lk = leftKeys[i] ?? leftKeys[0] ?? rk;
+      if (rk && lk && (base[rk] === undefined || base[rk] === '')) {
+        base[rk] = readFieldInsensitive(left as Record<string, unknown>, lk) as string | number | undefined;
+      }
+    }
     for (const c of rightCols) {
       if (c.dataType === 'number' && !leftColSet.has(c.name)) {
         base[c.name] = 0;
