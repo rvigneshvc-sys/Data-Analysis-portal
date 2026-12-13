@@ -573,6 +573,17 @@ export function FormulaAndGridWorkbench() {
     });
   }, [selectedColumns, formulas, pinnedCols, formattingRules, groupByFields, displayedRows]);
 
+  const pinnedBottomRowData = useMemo(() => {
+    if (!gridData?.columnTotals || Object.keys(gridData.columnTotals).length === 0) return undefined;
+    const totalsRow: Record<string, string | number> = {};
+    const firstCol = columnDefs[0]?.field || Object.keys(gridData.columnTotals)[0] || 'Total';
+    totalsRow[firstCol] = `Total (${gridData.totalRows.toLocaleString()} rows)`;
+    for (const [k, v] of Object.entries(gridData.columnTotals)) {
+      totalsRow[k] = v;
+    }
+    return [totalsRow];
+  }, [gridData, columnDefs]);
+
   const handleSortChanged = (e: SortChangedEvent) => {
     const colState = e.api.getColumnState().find((c) => c.sort);
     if (colState && colState.colId) {
@@ -1288,6 +1299,7 @@ export function FormulaAndGridWorkbench() {
               theme={gridTheme}
               rowData={displayedRows}
               columnDefs={columnDefs}
+              pinnedBottomRowData={pinnedBottomRowData}
               animateRows={false}
               suppressColumnVirtualisation={false}
               rowBuffer={20}

@@ -1215,13 +1215,22 @@ export function createApp() {
   });
 
   app.post('/api/analytics/pivot', requireAuth, (req, res) => {
-    const { filters, rowField, colField, valueField } = (req.body || {}) as {
+    const { filters, rowField, colField, valueField, formulas, joins } = (req.body || {}) as {
       filters?: Partial<AnalyticsFilterState>;
       rowField?: string;
       colField?: string;
       valueField?: string;
+      formulas?: CalculatedField[];
+      joins?: DatasetJoinSpec[];
     };
-    const pivot = computePivot(filters || {}, rowField || 'City', colField || 'Month', valueField || 'Loss Value');
+    const pivot = computePivot(
+      filters || {},
+      rowField || 'City',
+      colField || 'Month',
+      valueField || 'Loss Value',
+      formulas,
+      joins
+    );
     res.json(pivot);
   });
 

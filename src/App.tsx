@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
-  BarChart3,
   Database,
   Grid3X3,
   Menu,
@@ -9,14 +8,11 @@ import {
   RefreshCw,
   Shield,
   Sun,
-  Table2,
   X,
 } from 'lucide-react';
 import { ClearDataButton } from './components/ClearDataButton';
-import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FormulaAndGridWorkbench } from './components/FormulaAndGridWorkbench';
 import { GovernanceAndMailer } from './components/GovernanceAndMailer';
-import { PivotWorkbench } from './components/PivotWorkbench';
 import { PowerBiGetDataModal } from './components/PowerBiGetDataModal';
 import { SemanticModelBuilder } from './components/SemanticModelBuilder';
 import { fetchWorkspaceState, loginSession, openWorkspaceEventSource } from './lib/apiClient';
@@ -36,12 +32,10 @@ const NAV_ITEMS: Array<{
   id: PortalSection;
   label: string;
   breadcrumb: string;
-  Icon: typeof BarChart3;
+  Icon: typeof Database;
 }> = [
-  { id: 'dashboard', label: 'Executive Dashboard', breadcrumb: 'Executive Overview', Icon: BarChart3 },
   { id: 'models', label: 'Semantic Models', breadcrumb: 'Power BI Models & Data', Icon: Database },
   { id: 'grid', label: 'Formula & Grid', breadcrumb: 'Formula Studio & AG Grid', Icon: Grid3X3 },
-  { id: 'pivot', label: 'Pivot Analysis', breadcrumb: 'Pivot Matrix & Drilldown', Icon: Table2 },
   { id: 'governance', label: 'Security & Mailer', breadcrumb: 'RBAC, Audit & Auto-Mailer', Icon: Shield },
 ];
 
@@ -310,10 +304,8 @@ function PortalShell() {
             </div>
           ) : (
             <>
-              {activeSection === 'dashboard' && <ExecutiveDashboard />}
               {activeSection === 'models' && <SemanticModelBuilder />}
               {activeSection === 'grid' && <FormulaAndGridWorkbench />}
-              {activeSection === 'pivot' && <PivotWorkbench />}
               {activeSection === 'governance' && <GovernanceAndMailer />}
             </>
           )}

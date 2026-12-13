@@ -10,7 +10,7 @@ import type {
   WorkspaceSyncState,
 } from '../types/analytics';
 
-export type PortalSection = 'dashboard' | 'models' | 'grid' | 'pivot' | 'governance';
+export type PortalSection = 'models' | 'grid' | 'governance';
 
 export interface WorkspaceMetaState {
   revision: number;
@@ -88,7 +88,7 @@ function getInitialTheme(): 'light' | 'dark' {
 
 export const useAnalyticsStore = create<AnalyticsState>((set) => ({
   theme: getInitialTheme(),
-  activeSection: 'dashboard',
+  activeSection: 'models',
   powerBiModalOpen: false,
   user: null,
   filters: DEFAULT_FILTERS,

@@ -216,6 +216,7 @@ export interface GridPageResponse {
   pageSize: number;
   queryTimeMs: number;
   daxQuery: string;
+  columnTotals?: Record<string, number>;
 }
 
 export type UserRole = 'Admin' | 'Executive' | 'Analyst' | 'Viewer';
@@ -250,6 +251,7 @@ export interface MailSchedule {
   provider: 'Gmail' | 'SMTP' | 'Outlook';
   recipients: string[];
   viewId: string;
+  columns?: string[];
   enabled: boolean;
   nextRunAt: string;
   lastRunAt?: string;

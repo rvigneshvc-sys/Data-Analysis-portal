@@ -442,6 +442,8 @@ export async function fetchPivotMatrix(payload: {
   rowField: string;
   colField: string;
   valueField: string;
+  formulas?: CalculatedField[];
+  joins?: DatasetJoinSpec[];
 }): Promise<PivotResponse> {
   return apiFetch('/api/analytics/pivot', {
     method: 'POST',
@@ -551,6 +553,7 @@ export async function createMailScheduleApi(payload: {
   provider: 'Gmail' | 'SMTP' | 'Outlook';
   recipients: string[];
   viewId: string;
+  columns?: string[];
 }): Promise<{ schedule: MailSchedule }> {
   return apiFetch('/api/mailer/schedules', {
     method: 'POST',

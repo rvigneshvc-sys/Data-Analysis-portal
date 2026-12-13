@@ -670,10 +670,29 @@ export function computePivot(
   filters: Partial<AnalyticsFilterState>,
   rowField = 'City',
   colField = 'Month',
-  valueField = 'Loss Value'
+  valueField = 'Loss Value',
+  formulas?: CalculatedField[],
+  joins?: DatasetJoinSpec[]
 ): PivotResponse {
   const t0 = performance.now();
-  const rows = filterRows(filters);
+  const filtered = applyDatasetJoins(filterRows(filters), joins);
+
+  const compiledFormulas = (formulas || [])
+    .filter((f) => f.expression.trim().length > 0)
+    .map((f) => ({
+      spec: f,
+      compiled: compileFormula(f.expression),
+    }))
+    .filter((f) => f.compiled.valid);
+
+  const rows = filtered.map((r) => {
+    const rec = { ...(r as unknown as Record<string, string | number>) };
+    for (const cf of compiledFormulas) {
+      const val = cf.compiled.evaluate(rec);
+      rec[cf.spec.name] = cf.spec.format === 'percent' ? Number((val * 100).toFixed(2)) : Number(val.toFixed(2));
+    }
+    return rec as unknown as UnifiedFactRow;
+  });
 
   if (rows.length === 0) {
     return {
@@ -1224,6 +1243,9 @@ export function queryGridPage(params: {
     }))
     .filter((f) => f.compiled.valid);
 
+  const nonPercentFormulas = compiledFormulas.filter((cf) => cf.spec.format !== 'percent' && !cf.spec.name.includes('%'));
+  const percentFormulas = compiledFormulas.filter((cf) => cf.spec.format === 'percent' || cf.spec.name.includes('%'));
+
   const page = Math.max(1, params.page || 1);
   const pageSize = Math.min(500, Math.max(20, params.pageSize || 100));
 
@@ -1323,6 +1345,88 @@ export function queryGridPage(params: {
     return out;
   });
 
+  const columnTotals: Record<string, number> = {};
+  for (const r of workingRows) {
+    const raw = r as unknown as Record<string, string | number>;
+    const out: Record<string, string | number> = {};
+
+    if (groupFields.length > 0) {
+      for (const gf of groupFields) {
+        out[gf] = raw[gf] ?? '';
+      }
+      out.Records = Number(raw.Records ?? 1);
+      const seenNum = new Set<string>([...groupFields, 'Records']);
+      if (aliasGroups.size > 0) {
+        for (const [alias, specs] of aliasGroups.entries()) {
+          if (specs[0]?.dataType !== 'number' || seenNum.has(alias)) continue;
+          const colVal = specs.map((c) => raw[c.columnName]).find((v) => v !== undefined);
+          if (colVal !== undefined) {
+            seenNum.add(alias);
+            out[alias] = Number(colVal);
+          }
+        }
+      }
+      for (const sc of activeSourceColumns) {
+        if (sc.dataType === 'number' && !seenNum.has(sc.name) && raw[sc.name] !== undefined) {
+          seenNum.add(sc.name);
+          out[sc.name] = Number(raw[sc.name]);
+        }
+      }
+      if (seenNum.size === groupFields.length + 1) {
+        for (const k of Object.keys(raw)) {
+          if (!k.startsWith('_') && !k.includes('.') && !seenNum.has(k) && typeof raw[k] === 'number') {
+            seenNum.add(k);
+            out[k] = Number(raw[k]);
+          }
+        }
+      }
+    } else if (aliasGroups.size > 0) {
+      for (const [alias, specs] of aliasGroups.entries()) {
+        let resolved: string | number | undefined;
+        for (const c of specs) {
+          const scopedKey = `${c.tableName}.${c.columnName}`;
+          const candidate = raw[scopedKey] !== undefined && raw[scopedKey] !== '' ? raw[scopedKey] : raw[c.columnName];
+          if (candidate !== undefined && candidate !== '') {
+            resolved = candidate;
+            break;
+          }
+        }
+        if (resolved === undefined) {
+          resolved = specs[0]?.dataType === 'number' ? 0 : '';
+        }
+        out[alias] = resolved;
+      }
+    } else if (activeSourceColumns.length > 0) {
+      for (const sc of activeSourceColumns) {
+        out[sc.name] = raw[sc.name] ?? (sc.dataType === 'number' ? 0 : '');
+      }
+    } else {
+      for (const [k, v] of Object.entries(raw)) {
+        if (!k.startsWith('_')) out[k] = v;
+      }
+    }
+
+    for (const cf of nonPercentFormulas) {
+      const val = cf.compiled.evaluate({ ...raw, ...out });
+      out[cf.spec.name] = Number(val.toFixed(2));
+    }
+
+    for (const [k, v] of Object.entries(out)) {
+      if (typeof v === 'number' && !Number.isNaN(v)) {
+        columnTotals[k] = (columnTotals[k] || 0) + v;
+      }
+    }
+  }
+
+  for (const cf of percentFormulas) {
+    try {
+      const val = cf.compiled.evaluate(columnTotals);
+      columnTotals[cf.spec.name] = Number((val * 100).toFixed(2));
+    } catch {
+      columnTotals[cf.spec.name] = 0;
+    }
+  }
+
   return {
     rows: projectedRows,
     totalRows: workingRows.length,
@@ -1331,6 +1435,7 @@ export function queryGridPage(params: {
     pageSize,
     queryTimeMs: Number((performance.now() - t0).toFixed(2)),
     daxQuery,
+    columnTotals,
   };
 }
 
