@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Trash2 } from 'lucide-react';
 import { clearAllDatasets } from '../lib/apiClient';
 import { duckDbEngine } from '../lib/duckdbEngine';
+import { clearAllLocalFileHandles } from '../lib/liveXlsxManager';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
 
 interface ClearDataButtonProps {
@@ -21,6 +22,7 @@ export function ClearDataButton({ label = 'Clear Data', compact = false, onClear
     mutationFn: async () => {
       const res = await clearAllDatasets();
       await duckDbEngine.clearTable();
+      clearAllLocalFileHandles();
       clearWorkspaceState();
       return res;
     },

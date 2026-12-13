@@ -67,6 +67,9 @@ export interface DatasetJoinSpec {
   rightModelId: string;
   rightTable: string;
   rightKey: string;
+  leftKeys?: string[];
+  rightKeys?: string[];
+  combineMode?: 'row' | 'aggregate';
   joinType: JoinType;
 }
 
@@ -112,6 +115,7 @@ export interface AnalyticsFilterState {
   searchFsn: string;
   scaleMultiplier: number; // 1 = 5M virtual partition scale, 10 = 50M partition scale
   customRules: FilterCondition[];
+  modelIds?: string[];
 }
 
 export interface KpiSummary {
@@ -269,3 +273,89 @@ export interface CascadingOptions {
   months: string[];
   brands: string[];
 }
+
+export type FormatRuleOperator = 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'contains';
+export type FormatRuleTone = 'emerald' | 'amber' | 'rose' | 'sky';
+
+export interface ConditionalFormatRule {
+  id: string;
+  field: string;
+  operator: FormatRuleOperator;
+  value: string;
+  tone: FormatRuleTone;
+}
+
+export interface ColumnProfile {
+  name: string;
+  dataType: 'string' | 'number' | 'date';
+  nonNullCount: number;
+  nullCount: number;
+  completenessPct: number;
+  distinctCount: number;
+  duplicateCount: number;
+  min?: number;
+  max?: number;
+  avg?: number;
+  sum?: number;
+  topValues: Array<{ value: string; count: number }>;
+}
+
+export interface DataQualityProfileResponse {
+  totalRows: number;
+  totalColumns: number;
+  overallCompletenessPct: number;
+  duplicateRowKeys: number;
+  queryTimeMs: number;
+  columns: ColumnProfile[];
+}
+
+export type LiveConnectionSourceType = 'local-file' | 'cloud-url';
+
+export interface LiveXlsxConnection {
+  id: string;
+  name: string;
+  sourceType: LiveConnectionSourceType;
+  modelId: string;
+  sheetName?: string;
+  availableSheets?: string[];
+  selectedSheets?: string[];
+  syncAllSheets?: boolean;
+  sheetModels?: Record<string, string>;
+  sheetRowCounts?: Record<string, number>;
+  url?: string;
+  intervalSeconds: number;
+  mode: 'replace' | 'append';
+  enabled: boolean;
+  status: 'watching' | 'syncing' | 'paused' | 'needs-permission' | 'error';
+  lastModifiedMs?: number;
+  lastHash?: string;
+  lastSyncedAt?: string;
+  lastRowCount?: number;
+  lastError?: string;
+  createdBy?: string;
+}
+
+export interface WorkspaceSyncState {
+  revision: number;
+  updatedAt: string;
+  updatedBy: string;
+  eventType: string;
+  storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  datasetStatus: {
+    isCustomDatasetActive: boolean;
+    activeDatasetLabel: string;
+    rowCount: number;
+    sourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  };
+  models: Array<SemanticModel & { hasAccess: boolean }>;
+  views: SavedDatasetView[];
+  config: {
+    selectedModels: string[];
+    selectedColumns: SelectedColumnSpec[];
+    joins: DatasetJoinSpec[];
+    formulas: CalculatedField[];
+    formattingRules: ConditionalFormatRule[];
+    liveConnections: LiveXlsxConnection[];
+  };
+}
+

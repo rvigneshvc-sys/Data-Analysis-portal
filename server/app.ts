@@ -4,8 +4,10 @@ import {
   addDirectoryUser,
   attachAuthUser,
   clearAuditLogs,
+  exportAuthState,
   getAuditLogs,
   getDirectoryUsers,
+  hydrateAuthState,
   recordAuditLog,
   removeDirectoryUser,
   requireAuth,
@@ -18,13 +20,16 @@ import {
   buildArrowIpcBuffer,
   clearAllDatasets,
   computeCharts,
+  computeDataProfile,
   computeDeterministicInsights,
   computeKpis,
   computePivot,
   deleteSavedView,
+  exportDataEngineState,
   getCascadingOptions,
   getDatasetStatus,
   getSavedViews,
+  hydrateDataEngineState,
   ingestUploadedDataset,
   queryGridPage,
   removeDatasetByModel,
@@ -36,6 +41,7 @@ import {
   executeLivePowerBiDax,
   generateDaxQuery,
   getAllSemanticModels,
+  hydrateSemanticModels,
   registerCustomSemanticModel,
   removeSemanticModel,
 } from './powerbi.ts';
@@ -56,36 +62,146 @@ import {
   deleteMailSchedule,
   dispatchScheduleNow,
   getMailSchedules,
+  hydrateMailSchedules,
   toggleMailSchedule,
 } from './mailer.ts';
+import {
+  clearWorkspaceConfig,
+  ensureWorkspaceHydrated,
+  getWorkspaceConfig,
+  getWorkspaceMetadata,
+  persistWorkspace,
+  registerWorkspaceAdapters,
+  setWorkspaceConfig,
+  subscribeWorkspaceEvents,
+} from './workspaceStore.ts';
 import { askNaturalLanguageAnalytics, generateAiInsightsWithGemini } from './aiInsights.ts';
+import { fetchAndParseRemoteWorkbook } from './liveExcel.ts';
 import type {
   AnalyticsFilterState,
   CalculatedField,
+  ConditionalFormatRule,
   DatasetJoinSpec,
+  LiveXlsxConnection,
   SavedDatasetView,
   SelectedColumnSpec,
 } from '../src/types/analytics.ts';
 
+registerWorkspaceAdapters({
+  exportData: exportDataEngineState,
+  hydrateData: hydrateDataEngineState,
+  exportModels: getAllSemanticModels,
+  hydrateModels: hydrateSemanticModels,
+  exportAuth: exportAuthState,
+  hydrateAuth: hydrateAuthState,
+  exportMailer: getMailSchedules,
+  hydrateMailer: hydrateMailSchedules,
+});
+
 export function createApp() {
   const app = express();
 
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '50mb' }));
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     next();
   });
+  app.use('/api', async (_req, _res, next) => {
+    try {
+      await ensureWorkspaceHydrated();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
   app.use(attachAuthUser);
 
   // Healthcheck for Docker, Vercel & Cloud Run
   app.get('/api/health', (_req, res) => {
+    const meta = getWorkspaceMetadata();
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
+      revision: meta.revision,
+      storageMode: meta.storageMode,
       powerBiConfigured: Boolean(process.env.AZURE_CLIENT_ID && process.env.POWERBI_WORKSPACE_ID),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    });
+  });
+
+  // Centralized Workspace Sync & Live SSE Broadcast
+  app.get('/api/workspace/state', requireAuth, (req: AuthedRequest, res) => {
+    const meta = getWorkspaceMetadata();
+    const allowed = req.user!.allowedModels;
+    const hasWildcard = allowed.includes('*');
+    const models = getAllSemanticModels().map((m) => ({
+      ...m,
+      hasAccess: hasWildcard || allowed.includes(m.id),
+    }));
+    res.json({
+      ...meta,
+      datasetStatus: getDatasetStatus(),
+      models,
+      views: getSavedViews(),
+      config: getWorkspaceConfig(),
+    });
+  });
+
+  app.put('/api/workspace/config', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as {
+      selectedModels?: string[];
+      selectedColumns?: SelectedColumnSpec[];
+      joins?: DatasetJoinSpec[];
+      formulas?: CalculatedField[];
+      formattingRules?: ConditionalFormatRule[];
+      liveConnections?: LiveXlsxConnection[];
+    };
+    const nextConfig = setWorkspaceConfig({
+      selectedModels: Array.isArray(body.selectedModels) ? body.selectedModels : undefined,
+      selectedColumns: Array.isArray(body.selectedColumns) ? body.selectedColumns : undefined,
+      joins: Array.isArray(body.joins) ? body.joins : undefined,
+      formulas: Array.isArray(body.formulas) ? body.formulas : undefined,
+      formattingRules: Array.isArray(body.formattingRules) ? body.formattingRules : undefined,
+      liveConnections: Array.isArray(body.liveConnections) ? body.liveConnections : undefined,
+    });
+    const meta = await persistWorkspace(req.user!.email, 'WORKSPACE_CONFIG_UPDATED');
+    res.json({ ...meta, config: nextConfig });
+  });
+
+  app.get('/api/workspace/events', requireAuth, (req: AuthedRequest, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (eventName: string, payload: unknown) => {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    // Vercel serverless functions cannot hold infinite SSE streams open (causes 504 timeout).
+    // Notify the client to rely on centralized revision polling and end the response cleanly.
+    if (process.env.VERCEL === '1') {
+      sendEvent('serverless', getWorkspaceMetadata());
+      res.end();
+      return;
+    }
+
+    sendEvent('connected', getWorkspaceMetadata());
+
+    const unsubscribe = subscribeWorkspaceEvents((evt) => {
+      sendEvent('workspace-updated', evt);
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(`: heartbeat ${Date.now()}\n\n`);
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      res.end();
     });
   });
 
@@ -120,7 +236,7 @@ export function createApp() {
     res.json({ user: req.user });
   });
 
-  app.post('/api/auth/users', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+  app.post('/api/auth/users', requireAuth, requireRole(['Admin']), async (req: AuthedRequest, res) => {
     try {
       const { name, email, role } = (req.body || {}) as {
         name?: string;
@@ -140,13 +256,14 @@ export function createApp() {
         details: `Added ${created.name} with role ${created.role}`,
         status: 'SUCCESS',
       });
+      await persistWorkspace(req.user!.email, 'USER_ADDED');
       res.status(201).json({ user: created });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add user' });
     }
   });
 
-  app.patch('/api/auth/users/:id/role', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+  app.patch('/api/auth/users/:id/role', requireAuth, requireRole(['Admin']), async (req: AuthedRequest, res) => {
     try {
       const targetId = String(req.params.id);
       const { role } = (req.body || {}) as { role?: 'Admin' | 'Executive' | 'Analyst' | 'Viewer' };
@@ -159,13 +276,14 @@ export function createApp() {
         details: `Updated role for ${updated.name} to ${updated.role}`,
         status: 'SUCCESS',
       });
+      await persistWorkspace(req.user!.email, 'USER_ROLE_UPDATED');
       res.json({ user: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update user role' });
     }
   });
 
-  app.delete('/api/auth/users/:id', requireAuth, requireRole(['Admin']), (req: AuthedRequest, res) => {
+  app.delete('/api/auth/users/:id', requireAuth, requireRole(['Admin']), async (req: AuthedRequest, res) => {
     try {
       const targetId = String(req.params.id);
       const target = getDirectoryUsers().find((u) => u.id === targetId);
@@ -182,6 +300,7 @@ export function createApp() {
         details: `Removed user ${target?.name || targetId} from directory`,
         status: 'SUCCESS',
       });
+      await persistWorkspace(req.user!.email, 'USER_REMOVED');
       res.json({ deleted: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to remove user' });
@@ -204,51 +323,123 @@ export function createApp() {
     res.json(getDatasetStatus());
   });
 
-  app.post('/api/datasets/upload', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
-    const { datasetName, rows, mode } = (req.body || {}) as {
+  app.post('/api/datasets/upload', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
+    const {
+      datasetName,
+      rows,
+      columns,
+      rowTuples,
+      mode,
+      targetModelId,
+      sheetName,
+      isLiveSync,
+      chunkIndex,
+      totalChunks,
+    } = (req.body || {}) as {
       datasetName?: string;
       rows?: Array<Record<string, unknown>>;
-      mode?: 'replace' | 'append';
+      columns?: string[];
+      rowTuples?: unknown[][];
+      mode?: 'replace' | 'append' | 'upsert-model' | 'append-model';
+      targetModelId?: string;
+      sheetName?: string;
+      isLiveSync?: boolean;
+      chunkIndex?: number;
+      totalChunks?: number;
     };
 
-    if (!datasetName?.trim() || !Array.isArray(rows) || rows.length === 0) {
+    let decodedRows: Array<Record<string, unknown>> = [];
+    if (Array.isArray(columns) && Array.isArray(rowTuples) && columns.length > 0 && rowTuples.length > 0) {
+      const safeCols = columns.map((c) => String(c || '')).filter(
+        (c) => c && !c.startsWith('_') && c !== '__proto__' && c !== 'constructor' && c !== 'prototype'
+      );
+      decodedRows = rowTuples.map((tuple) => {
+        const obj: Record<string, unknown> = Object.create(null);
+        for (let i = 0; i < columns.length; i++) {
+          const colName = String(columns[i] || '');
+          if (!colName || colName.startsWith('_') || colName === '__proto__' || colName === 'constructor' || colName === 'prototype') {
+            continue;
+          }
+          if (Array.isArray(tuple) && tuple[i] !== undefined && tuple[i] !== null) {
+            obj[colName] = tuple[i];
+          }
+        }
+        return obj;
+      });
+      if (safeCols.length === 0) decodedRows = [];
+    } else if (Array.isArray(rows) && rows.length > 0) {
+      decodedRows = rows;
+    }
+
+    if (!datasetName?.trim() || decodedRows.length === 0) {
       res.status(400).json({ error: 'A dataset name and non-empty rows array are required.' });
       return;
     }
 
     const cleanName = datasetName.trim().slice(0, 80);
-    const modelId = `local-upload-${Date.now()}`;
-    if (mode !== 'append') {
+    const modelId = targetModelId?.trim() || `local-upload-${Date.now()}`;
+    const isFollowUpChunk = typeof chunkIndex === 'number' && chunkIndex > 0;
+    const isFinalChunk =
+      typeof totalChunks === 'number' && totalChunks > 1
+        ? (chunkIndex ?? 0) >= totalChunks - 1
+        : true;
+
+    const effectiveMode: 'replace' | 'append' | 'upsert-model' | 'append-model' = isFollowUpChunk
+      ? 'append-model'
+      : mode === 'append-model'
+        ? 'append-model'
+        : targetModelId?.trim()
+          ? 'upsert-model'
+          : mode === 'append'
+            ? 'append'
+            : 'replace';
+
+    if (!isFollowUpChunk && effectiveMode === 'replace') {
       clearAllSemanticModels();
     }
 
     const ingested = ingestUploadedDataset({
       modelId,
       datasetName: cleanName,
-      rows,
-      mode: mode === 'append' ? 'append' : 'replace',
+      rows: decodedRows,
+      mode: effectiveMode,
     });
 
+    if (!isFinalChunk) {
+      if (process.env.VERCEL === '1') {
+        await persistWorkspace(req.user!.email, 'DATASET_UPLOAD_CHUNK').catch(() => {});
+      }
+      res.json({
+        modelId,
+        chunkIndex: chunkIndex ?? 0,
+        partial: true,
+        ...ingested,
+      });
+      return;
+    }
+
+    const totalModelRows = ingested.modelRowCount || decodedRows.length;
+    const tableName = sheetName?.trim() || cleanName;
     registerCustomSemanticModel({
       id: modelId,
       name: cleanName,
       workspaceId: 'local-duckdb-workspace',
       datasetId: modelId,
-      description: `Imported file (${rows.length.toLocaleString()} source rows).`,
-      refreshStatus: 'Cached',
+      description: `${isLiveSync ? 'Live XLSX watch' : 'Imported file'} (${totalModelRows.toLocaleString()} source rows${sheetName ? ` · Sheet: ${sheetName}` : ''}).`,
+      refreshStatus: 'Synced',
       lastRefreshed: new Date().toISOString(),
-      estimatedRows: rows.length,
+      estimatedRows: totalModelRows,
       connectionMode: 'parquet-cache',
       tables: [
         {
           id: `tbl-${modelId}`,
-          name: cleanName,
-          rowCount: rows.length,
+          name: tableName,
+          rowCount: totalModelRows,
           columns: ingested.sourceColumns.map((c) => ({
             name: c.name,
             dataType: c.dataType,
             isKey: c.name === 'FSN',
-            tableName: cleanName,
+            tableName,
             modelId,
           })),
           measures: [],
@@ -257,24 +448,336 @@ export function createApp() {
       relationships: [],
     });
 
+    const prevCfg = getWorkspaceConfig();
+    const newCols: SelectedColumnSpec[] = ingested.sourceColumns.map((c, idx) => ({
+      id: `up-${modelId}-${idx}`,
+      modelId,
+      tableName,
+      columnName: c.name,
+      alias: c.name,
+      dataType: c.dataType,
+      format: c.dataType === 'number' ? 'number' : undefined,
+    }));
+
+    if (effectiveMode === 'upsert-model' || effectiveMode === 'append-model') {
+      const existingModelCols = prevCfg.selectedColumns.filter((c) => c.modelId === modelId);
+      const existingColNames = new Set(existingModelCols.map((c) => c.columnName));
+      const addedCols = newCols.filter((c) => !existingColNames.has(c.columnName));
+      const mergedSelectedCols =
+        existingModelCols.length > 0
+          ? [
+              ...prevCfg.selectedColumns.filter((c) => c.modelId !== modelId || ingested.sourceColumns.some((sc) => sc.name === c.columnName)),
+              ...addedCols,
+            ]
+          : [...prevCfg.selectedColumns, ...newCols];
+
+      setWorkspaceConfig({
+        selectedModels: Array.from(new Set([...prevCfg.selectedModels, modelId])),
+        selectedColumns: mergedSelectedCols,
+      });
+    } else {
+      setWorkspaceConfig({
+        selectedModels: effectiveMode === 'append' ? Array.from(new Set([...prevCfg.selectedModels, modelId])) : [modelId],
+        selectedColumns: effectiveMode === 'append' ? [...prevCfg.selectedColumns, ...newCols] : newCols,
+        joins: effectiveMode === 'append' ? prevCfg.joins : [],
+      });
+    }
+
+    const auditAction = isLiveSync ? 'XLSX_LIVE_SYNC' : 'DATASET_UPLOAD';
     recordAuditLog({
       actorEmail: req.user!.email,
       actorRole: req.user!.role,
-      action: 'DATASET_UPLOAD',
+      action: auditAction,
       resource: cleanName,
-      details: `Ingested ${rows.length.toLocaleString()} rows (${mode || 'replace'})`,
+      details: `${isLiveSync ? 'Live-synced' : 'Ingested'} ${totalModelRows.toLocaleString()} rows (${effectiveMode})`,
       status: 'SUCCESS',
     });
 
+    const meta = await persistWorkspace(req.user!.email, auditAction);
+
     res.json({
       modelId,
+      revision: meta.revision,
       ...ingested,
     });
   });
 
-  const handleClearDatasets = (req: AuthedRequest, res: express.Response) => {
+  // Live Cloud XLSX / Google Sheets / CSV URL Sync (Multi-sheet aware)
+  app.post('/api/datasets/live-url/sync', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
+    try {
+      const {
+        connectionId,
+        name,
+        url,
+        sheetName,
+        sheetNames,
+        syncAllSheets,
+        sheetModels: reqSheetModels,
+        intervalSeconds,
+        mode,
+        targetModelId,
+        previousHash,
+        force,
+      } = (req.body || {}) as {
+        connectionId?: string;
+        name?: string;
+        url?: string;
+        sheetName?: string;
+        sheetNames?: string[];
+        syncAllSheets?: boolean;
+        sheetModels?: Record<string, string>;
+        intervalSeconds?: number;
+        mode?: 'replace' | 'append';
+        targetModelId?: string;
+        previousHash?: string;
+        force?: boolean;
+      };
+
+      if (!url?.trim()) {
+        res.status(400).json({ error: 'A valid spreadsheet URL (.xlsx or .csv) is required.' });
+        return;
+      }
+
+      const prevCfgSnapshot = getWorkspaceConfig();
+      const existingConn = connectionId
+        ? prevCfgSnapshot.liveConnections.find((c) => c.id === connectionId)
+        : undefined;
+
+      const parsedSheetListFromInput = sheetNames && sheetNames.length > 0
+        ? sheetNames
+        : sheetName && sheetName.includes(',')
+          ? sheetName.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+
+      const effectiveSyncAll =
+        typeof syncAllSheets === 'boolean'
+          ? syncAllSheets
+          : parsedSheetListFromInput && parsedSheetListFromInput.length > 0
+            ? false
+            : sheetName?.trim()
+              ? false
+              : existingConn?.syncAllSheets ?? true;
+
+      const parsed = await fetchAndParseRemoteWorkbook({
+        url,
+        sheetName: sheetName?.trim() || undefined,
+        sheetNames: parsedSheetListFromInput,
+        syncAllSheets: effectiveSyncAll,
+      });
+
+      if (!force && previousHash && previousHash === parsed.contentHash) {
+        const meta = getWorkspaceMetadata();
+        res.json({
+          updated: false,
+          revision: meta.revision,
+          contentHash: parsed.contentHash,
+          availableSheets: parsed.availableSheets,
+          activeSheet: parsed.activeSheet,
+          rowCount: parsed.sheets.reduce((sum, s) => sum + s.rows.length, 0),
+        });
+        return;
+      }
+
+      const baseName = (name?.trim() || existingConn?.name || parsed.activeSheet || 'Live Cloud Workbook').slice(0, 72);
+      const isInitialReplace = !existingConn && !targetModelId && mode !== 'append';
+      if (isInitialReplace) {
+        clearAllSemanticModels();
+      }
+
+      const knownSheetModels: Record<string, string> = {
+        ...(existingConn?.sheetModels || {}),
+        ...(reqSheetModels || {}),
+      };
+
+      const nextSheetModels: Record<string, string> = {};
+      const nextSheetRowCounts: Record<string, number> = {};
+      const activeSheetNames = new Set(parsed.sheets.map((s) => s.name));
+
+      // Remove models for sheets that were previously tracked by this connection but are now excluded/deleted
+      const staleModelIds: string[] = [];
+      for (const [oldSheet, oldModelId] of Object.entries(knownSheetModels)) {
+        if (!activeSheetNames.has(oldSheet)) {
+          staleModelIds.push(oldModelId);
+          removeSemanticModel(oldModelId);
+          removeDatasetByModel(oldModelId);
+        }
+      }
+
+      const baseTs = Date.now();
+      const createdModelIds: string[] = [];
+      const createdColumns: SelectedColumnSpec[] = [];
+      const multiSheetMode = parsed.sheets.length > 1 || parsed.availableSheets.length > 1;
+      let totalSyncedRows = 0;
+      let lastIngested: ReturnType<typeof ingestUploadedDataset> | undefined;
+
+      for (let idx = 0; idx < parsed.sheets.length; idx++) {
+        const sheet = parsed.sheets[idx];
+        const safeSlug = sheet.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || `s${idx}`;
+        const sheetModelId =
+          knownSheetModels[sheet.name] ||
+          (parsed.sheets.length === 1 && targetModelId?.trim()
+            ? targetModelId.trim()
+            : `live-xlsx-${baseTs}-${idx}-${safeSlug}`);
+
+        nextSheetModels[sheet.name] = sheetModelId;
+        nextSheetRowCounts[sheet.name] = sheet.rows.length;
+        totalSyncedRows += sheet.rows.length;
+        createdModelIds.push(sheetModelId);
+
+        const modelDisplayName = multiSheetMode
+          ? `${baseName} · ${sheet.name}`.slice(0, 80)
+          : baseName.slice(0, 80);
+
+        const sheetMode: 'replace' | 'append' | 'upsert-model' =
+          idx === 0 && isInitialReplace ? 'replace' : 'upsert-model';
+
+        const ingested = ingestUploadedDataset({
+          modelId: sheetModelId,
+          datasetName: modelDisplayName,
+          rows: sheet.rows,
+          mode: sheetMode,
+        });
+        lastIngested = ingested;
+
+        registerCustomSemanticModel({
+          id: sheetModelId,
+          name: modelDisplayName,
+          workspaceId: 'cloud-xlsx-live',
+          datasetId: sheetModelId,
+          description: `Live Cloud XLSX (${sheet.rows.length.toLocaleString()} rows · Sheet: ${sheet.name}).`,
+          refreshStatus: 'Synced',
+          lastRefreshed: new Date().toISOString(),
+          estimatedRows: sheet.rows.length,
+          connectionMode: 'parquet-cache',
+          tables: [
+            {
+              id: `tbl-${sheetModelId}`,
+              name: sheet.name,
+              rowCount: sheet.rows.length,
+              columns: ingested.sourceColumns.map((c) => ({
+                name: c.name,
+                dataType: c.dataType,
+                isKey: c.name === 'FSN',
+                tableName: sheet.name,
+                modelId: sheetModelId,
+              })),
+              measures: [],
+            },
+          ],
+          relationships: [],
+        });
+
+        ingested.sourceColumns.forEach((c, cIdx) => {
+          createdColumns.push({
+            id: `live-${sheetModelId}-${cIdx}`,
+            modelId: sheetModelId,
+            tableName: sheet.name,
+            columnName: c.name,
+            alias: c.name,
+            dataType: c.dataType,
+            format: c.dataType === 'number' ? 'number' : undefined,
+          });
+        });
+      }
+
+      const prevCfg = getWorkspaceConfig();
+      const staleSet = new Set(staleModelIds);
+      const createdSet = new Set(createdModelIds);
+
+      const baseModels = isInitialReplace
+        ? []
+        : prevCfg.selectedModels.filter((m) => !staleSet.has(m));
+      const nextSelectedModels = Array.from(new Set([...baseModels, ...createdModelIds]));
+
+      const retainedColumns = isInitialReplace
+        ? []
+        : prevCfg.selectedColumns.filter((c) => {
+            if (staleSet.has(c.modelId)) return false;
+            if (!createdSet.has(c.modelId)) return true;
+            return createdColumns.some(
+              (nc) => nc.modelId === c.modelId && nc.columnName === c.columnName
+            );
+          });
+      const addedColumns = createdColumns.filter(
+        (nc) => !retainedColumns.some((ec) => ec.modelId === nc.modelId && ec.columnName === nc.columnName)
+      );
+      const nextSelectedColumns = [...retainedColumns, ...addedColumns];
+
+      const primaryModelId = createdModelIds[0];
+      const connId = connectionId || `conn-url-${baseTs}`;
+      const selectedSheetNames = parsed.sheets.map((s) => s.name);
+
+      const updatedConn: LiveXlsxConnection = {
+        id: connId,
+        name: baseName,
+        sourceType: 'cloud-url',
+        modelId: primaryModelId,
+        sheetName: parsed.activeSheet,
+        availableSheets: parsed.availableSheets,
+        selectedSheets: selectedSheetNames,
+        syncAllSheets: effectiveSyncAll,
+        sheetModels: nextSheetModels,
+        sheetRowCounts: nextSheetRowCounts,
+        url: parsed.normalizedUrl,
+        intervalSeconds: Math.max(10, Math.min(3600, Number(intervalSeconds || existingConn?.intervalSeconds || 30))),
+        mode: mode === 'append' ? 'append' : 'replace',
+        enabled: existingConn ? existingConn.enabled : true,
+        status: 'watching',
+        lastHash: parsed.contentHash,
+        lastSyncedAt: new Date().toISOString(),
+        lastRowCount: totalSyncedRows,
+        lastError: undefined,
+        createdBy: existingConn?.createdBy || req.user!.email,
+      };
+
+      const nextConnections = [
+        ...prevCfg.liveConnections.filter((c) => c.id !== connId),
+        updatedConn,
+      ];
+
+      setWorkspaceConfig({
+        selectedModels: nextSelectedModels,
+        selectedColumns: nextSelectedColumns,
+        joins: isInitialReplace ? [] : prevCfg.joins.filter((j) => !staleSet.has(j.leftModelId) && !staleSet.has(j.rightModelId)),
+        liveConnections: nextConnections,
+      });
+
+      recordAuditLog({
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        action: 'XLSX_LIVE_URL_SYNC',
+        resource: baseName,
+        details: `Synced ${totalSyncedRows.toLocaleString()} rows across ${selectedSheetNames.length} sheet(s): ${selectedSheetNames.join(', ')}`,
+        status: 'SUCCESS',
+      });
+
+      const meta = await persistWorkspace(req.user!.email, 'XLSX_LIVE_URL_SYNC');
+
+      res.json({
+        updated: true,
+        connection: updatedConn,
+        modelId: primaryModelId,
+        modelIds: createdModelIds,
+        revision: meta.revision,
+        rowCount: lastIngested?.rowCount ?? totalSyncedRows,
+        columns: lastIngested?.columns ?? [],
+        sourceColumns: lastIngested?.sourceColumns ?? [],
+        datasetLabel: lastIngested?.datasetLabel ?? baseName,
+        sheetsSummary: parsed.sheets.map((s) => ({
+          name: s.name,
+          modelId: nextSheetModels[s.name],
+          rowCount: s.rows.length,
+        })),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Live URL sync failed' });
+    }
+  });
+
+  const handleClearDatasets = async (req: AuthedRequest, res: express.Response) => {
     const cleared = clearAllDatasets();
     clearAllSemanticModels();
+    clearWorkspaceConfig();
     recordAuditLog({
       actorEmail: req.user!.email,
       actorRole: req.user!.role,
@@ -283,13 +786,14 @@ export function createApp() {
       details: 'Cleared all active rows, semantic models, and saved views',
       status: 'SUCCESS',
     });
-    res.json(cleared);
+    const meta = await persistWorkspace(req.user!.email, 'DATASET_CLEARED');
+    res.json({ ...cleared, revision: meta.revision });
   };
 
   app.post('/api/datasets/clear', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), handleClearDatasets);
   app.delete('/api/datasets', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), handleClearDatasets);
 
-  app.delete('/api/datasets/models/:modelId', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
+  app.delete('/api/datasets/models/:modelId', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     const modelId = String(req.params.modelId);
     const prevRowCount = getDatasetStatus().rowCount;
     const removedModel = removeSemanticModel(modelId);
@@ -298,6 +802,41 @@ export function createApp() {
       res.status(404).json({ error: 'Model not found' });
       return;
     }
+    const prevCfg = getWorkspaceConfig();
+    const nextLiveConnections: LiveXlsxConnection[] = [];
+    for (const conn of prevCfg.liveConnections) {
+      const sheetModels = conn.sheetModels ? { ...conn.sheetModels } : {};
+      const matchedSheet = Object.entries(sheetModels).find(([, mId]) => mId === modelId)?.[0];
+      if (!matchedSheet && conn.modelId !== modelId) {
+        nextLiveConnections.push(conn);
+        continue;
+      }
+      if (matchedSheet) {
+        delete sheetModels[matchedSheet];
+        const remainingSheets = Object.keys(sheetModels);
+        if (remainingSheets.length > 0) {
+          const nextRowCounts = { ...(conn.sheetRowCounts || {}) };
+          delete nextRowCounts[matchedSheet];
+          nextLiveConnections.push({
+            ...conn,
+            modelId: sheetModels[remainingSheets[0]],
+            sheetName: remainingSheets[0],
+            selectedSheets: remainingSheets,
+            syncAllSheets: false,
+            sheetModels,
+            sheetRowCounts: nextRowCounts,
+            lastRowCount: Object.values(nextRowCounts).reduce((sum, n) => sum + n, 0),
+          });
+        }
+      }
+    }
+
+    setWorkspaceConfig({
+      selectedModels: prevCfg.selectedModels.filter((m) => m !== modelId),
+      selectedColumns: prevCfg.selectedColumns.filter((c) => c.modelId !== modelId),
+      joins: prevCfg.joins.filter((j) => j.leftModelId !== modelId && j.rightModelId !== modelId),
+      liveConnections: nextLiveConnections,
+    });
     recordAuditLog({
       actorEmail: req.user!.email,
       actorRole: req.user!.role,
@@ -306,7 +845,8 @@ export function createApp() {
       details: `Removed model and purged its rows (${remaining.rowCount.toLocaleString()} rows remaining)`,
       status: 'SUCCESS',
     });
-    res.json({ removed: true, ...remaining });
+    const meta = await persistWorkspace(req.user!.email, 'MODEL_REMOVED');
+    res.json({ removed: true, revision: meta.revision, ...remaining });
   });
 
   // Excel-style Power BI Service Delegated Connector (No Azure Portal / App Registration required)
@@ -491,6 +1031,22 @@ export function createApp() {
         relationships: [],
       });
 
+      const prevCfg = getWorkspaceConfig();
+      const newCols: SelectedColumnSpec[] = ingested.sourceColumns.map((c, idx) => ({
+        id: `pbi-col-${modelId}-${idx}`,
+        modelId,
+        tableName: tableName || cleanName,
+        columnName: c.name,
+        alias: c.name,
+        dataType: c.dataType,
+        format: c.dataType === 'number' ? 'number' : undefined,
+      }));
+      setWorkspaceConfig({
+        selectedModels: mode === 'append' ? Array.from(new Set([...prevCfg.selectedModels, modelId])) : [modelId],
+        selectedColumns: mode === 'append' ? [...prevCfg.selectedColumns, ...newCols] : newCols,
+        joins: mode === 'append' ? prevCfg.joins : [],
+      });
+
       recordAuditLog({
         actorEmail: req.user!.email,
         actorRole: req.user!.role,
@@ -500,8 +1056,11 @@ export function createApp() {
         status: 'SUCCESS',
       });
 
+      const meta = await persistWorkspace(req.user!.email, 'POWERBI_PULL');
+
       res.json({
         modelId,
+        revision: meta.revision,
         daxQuery,
         previewRows: rows.slice(0, 20),
         ...ingested,
@@ -586,7 +1145,7 @@ export function createApp() {
     res.json({ views: getSavedViews() });
   });
 
-  app.post('/api/views', requireAuth, requireRole(['Admin', 'Analyst', 'Executive']), (req: AuthedRequest, res) => {
+  app.post('/api/views', requireAuth, requireRole(['Admin', 'Analyst', 'Executive']), async (req: AuthedRequest, res) => {
     const body = req.body as SavedDatasetView;
     if (!body?.name || !Array.isArray(body.columns)) {
       res.status(400).json({ error: 'View name and columns are required.' });
@@ -606,10 +1165,11 @@ export function createApp() {
       details: `Saved cross-model view with ${saved.columns.length} columns and ${saved.joins.length} joins`,
       status: 'SUCCESS',
     });
+    await persistWorkspace(req.user!.email, 'VIEW_SAVED');
     res.json({ view: saved });
   });
 
-  app.delete('/api/views/:id', requireAuth, requireRole(['Admin', 'Analyst', 'Executive']), (req: AuthedRequest, res) => {
+  app.delete('/api/views/:id', requireAuth, requireRole(['Admin', 'Analyst', 'Executive']), async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
     const removed = deleteSavedView(id);
     if (!removed) {
@@ -624,6 +1184,7 @@ export function createApp() {
       details: 'Deleted saved dataset view',
       status: 'SUCCESS',
     });
+    await persistWorkspace(req.user!.email, 'VIEW_DELETED');
     res.json({ deleted: true });
   });
 
@@ -649,7 +1210,8 @@ export function createApp() {
     const charts = computeCharts(filters);
     const cascading = getCascadingOptions(filters);
     const insights = computeDeterministicInsights(filters);
-    res.json({ kpis, charts, cascading, insights });
+    const { rowCount: datasetRowCount } = getDatasetStatus();
+    res.json({ kpis, charts, cascading, insights, datasetRowCount });
   });
 
   app.post('/api/analytics/pivot', requireAuth, (req, res) => {
@@ -664,7 +1226,7 @@ export function createApp() {
   });
 
   app.post('/api/analytics/grid', requireAuth, (req, res) => {
-    const { filters, page, pageSize, sortBy, sortDir, selectedColumns, formulas, joins } = (req.body || {}) as {
+    const { filters, page, pageSize, sortBy, sortDir, selectedColumns, formulas, joins, groupBy } = (req.body || {}) as {
       filters?: Partial<AnalyticsFilterState>;
       page?: number;
       pageSize?: number;
@@ -673,6 +1235,7 @@ export function createApp() {
       selectedColumns?: SelectedColumnSpec[];
       formulas?: CalculatedField[];
       joins?: DatasetJoinSpec[];
+      groupBy?: string[];
     };
     const result = queryGridPage({
       filters: filters || {},
@@ -683,18 +1246,26 @@ export function createApp() {
       selectedColumns,
       formulas,
       joins,
+      groupBy,
     });
     res.json(result);
   });
 
+  app.post('/api/analytics/profile', requireAuth, (req, res) => {
+    const filters = (req.body?.filters || {}) as Partial<AnalyticsFilterState>;
+    const profile = computeDataProfile(filters);
+    res.json(profile);
+  });
+
   // Apache Arrow IPC Binary Stream Endpoint for DuckDB-WASM
   app.post('/api/analytics/arrow', requireAuth, (req, res) => {
-    const { filters, limit } = (req.body || {}) as {
+    const { filters, limit, joins } = (req.body || {}) as {
       filters?: Partial<AnalyticsFilterState>;
       limit?: number;
+      joins?: DatasetJoinSpec[];
     };
     const safeLimit = Math.min(40_000, Math.max(1000, Number(limit || 25_000)));
-    const ipcBytes = buildArrowIpcBuffer(filters || {}, safeLimit);
+    const ipcBytes = buildArrowIpcBuffer(filters || {}, safeLimit, joins);
     res.setHeader('Content-Type', 'application/vnd.apache.arrow.stream');
     res.setHeader('X-Arrow-Rows', String(safeLimit));
     res.send(Buffer.from(ipcBytes));
@@ -733,7 +1304,7 @@ export function createApp() {
     res.json({ schedules: getMailSchedules() });
   });
 
-  app.post('/api/mailer/schedules', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
+  app.post('/api/mailer/schedules', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     const body = req.body as {
       name: string;
       frequency: 'Daily' | 'Weekly' | 'Monthly';
@@ -763,19 +1334,21 @@ export function createApp() {
       details: `${created.frequency} ${created.format} via ${created.provider}`,
       status: 'SUCCESS',
     });
+    await persistWorkspace(req.user!.email, 'MAILER_CREATED');
     res.json({ schedule: created });
   });
 
-  app.post('/api/mailer/schedules/:id/toggle', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req, res) => {
+  app.post('/api/mailer/schedules/:id/toggle', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     const updated = toggleMailSchedule(String(req.params.id));
     if (!updated) {
       res.status(404).json({ error: 'Schedule not found' });
       return;
     }
+    await persistWorkspace(req.user!.email, 'MAILER_TOGGLED');
     res.json({ schedule: updated });
   });
 
-  app.delete('/api/mailer/schedules/:id', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (req: AuthedRequest, res) => {
+  app.delete('/api/mailer/schedules/:id', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
     const deleted = deleteMailSchedule(id);
     if (!deleted) {
@@ -790,6 +1363,7 @@ export function createApp() {
       details: 'Deleted report schedule',
       status: 'SUCCESS',
     });
+    await persistWorkspace(req.user!.email, 'MAILER_DELETED');
     res.json({ deleted: true });
   });
 
@@ -804,6 +1378,7 @@ export function createApp() {
         details: result.message,
         status: 'SUCCESS',
       });
+      await persistWorkspace(req.user!.email, 'MAILER_DISPATCH');
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Mail dispatch failed' });
@@ -819,8 +1394,9 @@ export function createApp() {
     res.json({ logs: getAuditLogs() });
   });
 
-  app.delete('/api/audit/logs', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), (_req, res) => {
+  app.delete('/api/audit/logs', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
     clearAuditLogs();
+    await persistWorkspace(req.user!.email, 'AUDIT_CLEARED');
     res.json({ cleared: true });
   });
 
@@ -829,11 +1405,17 @@ export function createApp() {
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
   });
 
-  // Global JSON error handler so server errors never return HTML
+  // Global JSON error handler so server errors (including 413 payload limits) never return HTML
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const errObj = err as { status?: number; statusCode?: number; message?: string };
+    const status = typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+        ? errObj.statusCode
+        : 500;
     const message = err instanceof Error ? err.message : 'Internal server error';
     if (!res.headersSent) {
-      res.status(500).json({ error: message });
+      res.status(status).json({ error: message });
     }
   });
 

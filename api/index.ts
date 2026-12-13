@@ -33,5 +33,9 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     req.url = `${parsed.pathname}${remainingQs ? `?${remainingQs}` : ''}`;
   }
 
+  if (req.readableEnded && 'body' in req && (req as IncomingMessage & { body?: unknown }).body !== undefined) {
+    (req as IncomingMessage & { _body?: boolean })._body = true;
+  }
+
   return app(req, res);
 }

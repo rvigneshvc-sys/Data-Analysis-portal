@@ -33,6 +33,13 @@ export function clearAllSemanticModels(): void {
   CONNECTED_SEMANTIC_MODELS.length = 0;
 }
 
+export function hydrateSemanticModels(models: SemanticModel[]): void {
+  CONNECTED_SEMANTIC_MODELS.length = 0;
+  for (const m of models) {
+    CONNECTED_SEMANTIC_MODELS.push(m);
+  }
+}
+
 function escapeDaxLiteral(val: string): string {
   return val.replace(/"/g, '""');
 }
@@ -74,7 +81,15 @@ export function generateDaxQuery(
 
   const joinComment =
     joins && joins.length > 0
-      ? `// Cross-Model Joins (${joins.map((j) => `${j.leftTable} ${j.joinType} JOIN ${j.rightTable} ON ${j.leftKey}=${j.rightKey}`).join(' ; ')})\n`
+      ? `// Cross-Model Joins (${joins
+          .map((j) => {
+            const lk = j.leftKeys?.length ? j.leftKeys : [j.leftKey];
+            const rk = j.rightKeys?.length ? j.rightKeys : [j.rightKey];
+            const pairs = lk.map((k, idx) => `${k}=${rk[idx] ?? rk[0] ?? k}`).join(' AND ');
+            const modeTag = j.combineMode === 'aggregate' ? ' [AGGREGATE]' : '';
+            return `${j.leftTable} ${j.joinType} JOIN ${j.rightTable} ON (${pairs})${modeTag}`;
+          })
+          .join(' ; ')})\n`
       : '';
 
   const projections = selectedColumns

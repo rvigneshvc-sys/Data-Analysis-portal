@@ -154,6 +154,8 @@ export function PowerBiGetDataModal({ open, onClose }: PowerBiGetDataModalProps)
 
   const setSelectedModels = useAnalyticsStore((s) => s.setSelectedModels);
   const selectedModels = useAnalyticsStore((s) => s.selectedModels);
+  const selectedColumns = useAnalyticsStore((s) => s.selectedColumns);
+  const setWorkspaceMeta = useAnalyticsStore((s) => s.setWorkspaceMeta);
   const pullMutation = useMutation({
     mutationFn: () =>
       pullPowerBiServiceData({
@@ -172,7 +174,7 @@ export function PowerBiGetDataModal({ open, onClose }: PowerBiGetDataModalProps)
       setSelectedModels(loadMode === 'append' ? Array.from(new Set([...selectedModels, res.modelId])) : [res.modelId]);
       if (res.sourceColumns.length > 0) {
         const newCols: SelectedColumnSpec[] = res.sourceColumns.map((sc, idx) => ({
-          id: `pbi-col-${idx}`,
+          id: `pbi-col-${res.modelId}-${idx}`,
           modelId: res.modelId,
           tableName: selectedTable || selectedDataset?.name || 'Power BI',
           columnName: sc.name,
@@ -180,7 +182,10 @@ export function PowerBiGetDataModal({ open, onClose }: PowerBiGetDataModalProps)
           dataType: sc.dataType,
           format: sc.dataType === 'number' ? 'number' : undefined,
         }));
-        setSelectedColumns(newCols);
+        setSelectedColumns(loadMode === 'append' ? [...selectedColumns, ...newCols] : newCols);
+      }
+      if (typeof res.revision === 'number') {
+        setWorkspaceMeta({ revision: res.revision });
       }
       queryClient.invalidateQueries();
       setActiveSection('grid');

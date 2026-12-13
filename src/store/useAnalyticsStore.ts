@@ -3,11 +3,21 @@ import type {
   AnalyticsFilterState,
   AuthUser,
   CalculatedField,
+  ConditionalFormatRule,
   DatasetJoinSpec,
+  LiveXlsxConnection,
   SelectedColumnSpec,
+  WorkspaceSyncState,
 } from '../types/analytics';
 
 export type PortalSection = 'dashboard' | 'models' | 'grid' | 'pivot' | 'governance';
+
+export interface WorkspaceMetaState {
+  revision: number;
+  updatedAt: string;
+  updatedBy: string;
+  storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+}
 
 interface AnalyticsState {
   theme: 'light' | 'dark';
@@ -19,7 +29,10 @@ interface AnalyticsState {
   selectedColumns: SelectedColumnSpec[];
   joins: DatasetJoinSpec[];
   formulas: CalculatedField[];
+  formattingRules: ConditionalFormatRule[];
+  liveConnections: LiveXlsxConnection[];
   activeViewId: string;
+  workspaceMeta: WorkspaceMetaState;
   duckdbStatus: {
     ready: boolean;
     mode: string;
@@ -37,7 +50,11 @@ interface AnalyticsState {
   setSelectedColumns: (cols: SelectedColumnSpec[]) => void;
   setJoins: (joins: DatasetJoinSpec[]) => void;
   setFormulas: (formulas: CalculatedField[]) => void;
+  setFormattingRules: (rules: ConditionalFormatRule[]) => void;
+  setLiveConnections: (conns: LiveXlsxConnection[]) => void;
   setActiveViewId: (viewId: string) => void;
+  setWorkspaceMeta: (meta: Partial<WorkspaceMetaState>) => void;
+  applyRemoteWorkspace: (state: WorkspaceSyncState) => void;
   setDuckdbStatus: (status: Partial<AnalyticsState['duckdbStatus']>) => void;
   clearWorkspaceState: () => void;
 }
@@ -52,10 +69,25 @@ export const DEFAULT_FILTERS: AnalyticsFilterState = {
   searchFsn: '',
   scaleMultiplier: 1,
   customRules: [],
+  modelIds: [],
 };
 
+function getInitialTheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined') return 'light';
+  try {
+    const saved = window.localStorage.getItem('enterprise-analytics-theme');
+    if (saved === 'dark' || saved === 'light') {
+      document.documentElement.classList.toggle('dark', saved === 'dark');
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
+
 export const useAnalyticsStore = create<AnalyticsState>((set) => ({
-  theme: 'light',
+  theme: getInitialTheme(),
   activeSection: 'dashboard',
   powerBiModalOpen: false,
   user: null,
@@ -64,7 +96,15 @@ export const useAnalyticsStore = create<AnalyticsState>((set) => ({
   selectedColumns: [],
   joins: [],
   formulas: [],
+  formattingRules: [],
+  liveConnections: [],
   activeViewId: '',
+  workspaceMeta: {
+    revision: 0,
+    updatedAt: '',
+    updatedBy: 'system',
+    storageMode: 'server-file',
+  },
   duckdbStatus: {
     ready: false,
     mode: 'idle',
@@ -75,6 +115,11 @@ export const useAnalyticsStore = create<AnalyticsState>((set) => ({
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('dark', theme === 'dark');
     }
+    try {
+      window.localStorage.setItem('enterprise-analytics-theme', theme);
+    } catch {
+      // ignore
+    }
     set({ theme });
   },
   toggleTheme: () =>
@@ -82,6 +127,11 @@ export const useAnalyticsStore = create<AnalyticsState>((set) => ({
       const next = state.theme === 'light' ? 'dark' : 'light';
       if (typeof document !== 'undefined') {
         document.documentElement.classList.toggle('dark', next === 'dark');
+      }
+      try {
+        window.localStorage.setItem('enterprise-analytics-theme', next);
+      } catch {
+        // ignore
       }
       return { theme: next };
     }),
@@ -97,24 +147,61 @@ export const useAnalyticsStore = create<AnalyticsState>((set) => ({
   setSelectedColumns: (selectedColumns) => set({ selectedColumns }),
   setJoins: (joins) => set({ joins }),
   setFormulas: (formulas) => set({ formulas }),
+  setFormattingRules: (formattingRules) => set({ formattingRules }),
+  setLiveConnections: (liveConnections) => set({ liveConnections }),
   setActiveViewId: (activeViewId) => set({ activeViewId }),
+  setWorkspaceMeta: (patch) =>
+    set((state) => ({
+      workspaceMeta: { ...state.workspaceMeta, ...patch },
+    })),
+  applyRemoteWorkspace: (remote) =>
+    set((state) => {
+      const prevById = new Map(state.liveConnections.map((c) => [c.id, c]));
+      const mergedConns = (remote.config?.liveConnections || []).map((rc) => {
+        const local = prevById.get(rc.id);
+        if (rc.sourceType === 'local-file' && local?.status === 'watching') {
+          return { ...rc, status: local.status };
+        }
+        return rc;
+      });
+      return {
+        selectedModels: remote.config?.selectedModels || [],
+        selectedColumns: remote.config?.selectedColumns || [],
+        joins: remote.config?.joins || [],
+        formulas: remote.config?.formulas || [],
+        formattingRules: remote.config?.formattingRules || [],
+        liveConnections: mergedConns,
+        workspaceMeta: {
+          revision: remote.revision,
+          updatedAt: remote.updatedAt,
+          updatedBy: remote.updatedBy,
+          storageMode: remote.storageMode,
+        },
+      };
+    }),
   setDuckdbStatus: (patch) =>
     set((state) => ({
       duckdbStatus: { ...state.duckdbStatus, ...patch },
     })),
   clearWorkspaceState: () =>
-    set({
+    set((state) => ({
       filters: DEFAULT_FILTERS,
       selectedModels: [],
       selectedColumns: [],
       joins: [],
       formulas: [],
+      formattingRules: [],
+      liveConnections: [],
       activeViewId: '',
+      workspaceMeta: {
+        ...state.workspaceMeta,
+        revision: state.workspaceMeta.revision + 1,
+      },
       duckdbStatus: {
         ready: false,
         mode: 'idle',
         rowsLoaded: 0,
         loadTimeMs: 0,
       },
-    }),
+    })),
 }));

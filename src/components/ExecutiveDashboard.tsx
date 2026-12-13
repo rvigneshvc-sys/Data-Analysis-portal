@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { ArrowDownRight, ArrowUpRight, Database, RefreshCw, Send, Sparkles, Upload } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, Database, FileSpreadsheet, RefreshCw, Send, Sparkles, Upload } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { askAiQuestion, fetchAnalyticsSummary, fetchGeminiInsights } from '../lib/apiClient';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
 import { ClearDataButton } from './ClearDataButton';
@@ -317,7 +318,9 @@ export function ExecutiveDashboard() {
   }, [data?.charts.sankey, axisColor]);
 
   const kpis = data?.kpis;
+  const datasetRowCount = data?.datasetRowCount ?? kpis?.totalRecords ?? 0;
   const insights = aiInsightsOverride?.cards ?? data?.insights ?? [];
+  const resetFilters = useAnalyticsStore((s) => s.resetFilters);
 
   const handleAsk = (e: React.FormEvent) => {
     e.preventDefault();
@@ -325,7 +328,7 @@ export function ExecutiveDashboard() {
     askMutation.mutate(nlQuestion.trim());
   };
 
-  if (!isLoading && kpis && kpis.totalRecords === 0) {
+  if (!isLoading && kpis && datasetRowCount === 0) {
     return (
       <div className="space-y-6">
         <section className="border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
@@ -360,11 +363,82 @@ export function ExecutiveDashboard() {
     );
   }
 
+  if (!isLoading && kpis && datasetRowCount > 0 && kpis.totalRecords === 0) {
+    return (
+      <div className="space-y-6">
+        <FilterBar
+          cascading={data?.cascading}
+          rightActions={<ClearDataButton onCleared={() => setAiInsightsOverride(null)} />}
+        />
+        <section className="border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+            No rows match the active filters ({datasetRowCount.toLocaleString('en-IN')} rows loaded in workspace)
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Adjust or reset your filter selections to view executive metrics and charts.
+          </p>
+          <button
+            type="button"
+            onClick={resetFilters}
+            className="mt-4 h-9 bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700"
+          >
+            Reset Filters
+          </button>
+        </section>
+      </div>
+    );
+  }
+
+  const handleExportSnapshot = () => {
+    if (!data) return;
+    const wb = XLSX.utils.book_new();
+    const kpiSheet = XLSX.utils.json_to_sheet([
+      { Metric: 'Total Loss', Value: data.kpis.totalLoss },
+      { Metric: 'Total Recovery', Value: data.kpis.totalRecovery },
+      { Metric: 'Net Impact', Value: data.kpis.netImpact },
+      { Metric: 'Loss % of Sales', Value: data.kpis.lossPct },
+      { Metric: 'Recovery %', Value: data.kpis.recoveryPct },
+      { Metric: 'Sales Value', Value: data.kpis.salesValue },
+      { Metric: 'Total Records', Value: data.kpis.totalRecords },
+    ]);
+    XLSX.utils.book_append_sheet(wb, kpiSheet, 'Executive KPIs');
+    if (data.charts.byCity.length > 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data.charts.byCity), 'By City');
+    }
+    if (data.charts.byMonth.length > 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data.charts.byMonth), 'By Month');
+    }
+    if (data.charts.byVertical.length > 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data.charts.byVertical), 'By Vertical');
+    }
+    if (insights.length > 0) {
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet(insights.map((i) => ({ Category: i.category, Title: i.title, Metric: i.metricValue, Summary: i.summary, Action: i.recommendedAction }))),
+        'Insights'
+      );
+    }
+    XLSX.writeFile(wb, `executive-snapshot-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+
   return (
     <div className="space-y-6">
       <FilterBar
         cascading={data?.cascading}
-        rightActions={<ClearDataButton onCleared={() => setAiInsightsOverride(null)} />}
+        rightActions={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!data || (kpis?.totalRecords ?? 0) === 0}
+              onClick={handleExportSnapshot}
+              className="flex h-9 items-center gap-1.5 whitespace-nowrap border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-sky-600" />
+              <span>Export Snapshot</span>
+            </button>
+            <ClearDataButton onCleared={() => setAiInsightsOverride(null)} />
+          </div>
+        }
       />
 
       {error && (

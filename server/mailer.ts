@@ -9,6 +9,13 @@ export function getMailSchedules(): MailSchedule[] {
   return mailSchedules;
 }
 
+export function hydrateMailSchedules(schedules: MailSchedule[]): void {
+  mailSchedules.length = 0;
+  for (const s of schedules) {
+    mailSchedules.push({ ...s });
+  }
+}
+
 export function createMailSchedule(input: Omit<MailSchedule, 'id' | 'nextRunAt'>): MailSchedule {
   const daysAhead = input.frequency === 'Daily' ? 1 : input.frequency === 'Weekly' ? 7 : 30;
   const created: MailSchedule = {

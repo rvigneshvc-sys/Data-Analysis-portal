@@ -2,7 +2,18 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { AuditLogEntry, AuthUser, UserRole } from '../src/types/analytics.ts';
 
-const SESSION_SIGNING_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveSessionSigningSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (kvToken && kvToken.trim().length > 0) {
+    return crypto.createHmac('sha256', kvToken.trim()).update('enterprise-analytics-session-v1').digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SIGNING_SECRET = resolveSessionSigningSecret();
 
 const VALID_ROLES: UserRole[] = ['Admin', 'Executive', 'Analyst', 'Viewer'];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -70,6 +81,40 @@ export function clearAuditLogs(): void {
 
 export function getDirectoryUsers(): AuthUser[] {
   return ENTERPRISE_DIRECTORY;
+}
+
+export function exportAuthState(): { directoryUsers: AuthUser[]; auditLogs: AuditLogEntry[] } {
+  return {
+    directoryUsers: ENTERPRISE_DIRECTORY.map((u) => ({ ...u })),
+    auditLogs: auditLogs.map((l) => ({ ...l })),
+  };
+}
+
+export function hydrateAuthState(state: {
+  directoryUsers?: AuthUser[];
+  auditLogs?: AuditLogEntry[];
+}): void {
+  if (Array.isArray(state.directoryUsers) && state.directoryUsers.length > 0) {
+    const primary = ENTERPRISE_DIRECTORY.find((u) => u.id === 'usr-admin-01');
+    const incoming = state.directoryUsers.filter((u) => u && u.id && u.email && u.role);
+    const hasPrimary = incoming.some((u) => u.id === 'usr-admin-01');
+    ENTERPRISE_DIRECTORY.length = 0;
+    if (!hasPrimary && primary) {
+      ENTERPRISE_DIRECTORY.push({ ...primary });
+    }
+    for (const u of incoming) {
+      ENTERPRISE_DIRECTORY.push({
+        ...u,
+        isPrimary: u.id === 'usr-admin-01' ? true : u.isPrimary,
+      });
+    }
+  }
+  if (Array.isArray(state.auditLogs)) {
+    auditLogs.length = 0;
+    for (const entry of state.auditLogs.slice(0, 200)) {
+      auditLogs.push({ ...entry });
+    }
+  }
 }
 
 export function addDirectoryUser(input: { name: string; email: string; role: UserRole }): AuthUser {
@@ -181,8 +226,12 @@ export interface AuthedRequest extends Request {
 
 export function attachAuthUser(req: AuthedRequest, _res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
+  let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  // EventSource cannot attach custom Authorization headers; allow token query solely on SSE events stream
+  if (!token && req.path === '/api/workspace/events' && typeof req.query?.token === 'string') {
+    token = req.query.token.trim();
+  }
+  if (token) {
     const verified = verifySessionToken(token);
     if (verified) {
       req.user = verified;

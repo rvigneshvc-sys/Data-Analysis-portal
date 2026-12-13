@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarClock, Mail, Play, Plus, ShieldCheck, Trash2, UserCheck, UserPlus } from 'lucide-react';
+import { CalendarClock, Cloud, Mail, Play, Plus, ShieldCheck, Trash2, UserCheck, UserPlus } from 'lucide-react';
 import {
   clearAuditLogsApi,
   createDirectoryUserApi,
@@ -22,6 +22,7 @@ export function GovernanceAndMailer() {
   const queryClient = useQueryClient();
   const user = useAnalyticsStore((s) => s.user);
   const setUser = useAnalyticsStore((s) => s.setUser);
+  const workspaceMeta = useAnalyticsStore((s) => s.workspaceMeta);
 
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
@@ -40,7 +41,7 @@ export function GovernanceAndMailer() {
     queryFn: fetchDirectory,
   });
 
-  const { data: schedData } = useQuery({
+  const { data: schedData, error: schedError } = useQuery({
     queryKey: ['mail-schedules', user?.id],
     queryFn: fetchMailSchedules,
     enabled: Boolean(user),
@@ -164,6 +165,29 @@ export function GovernanceAndMailer() {
 
   return (
     <div className="space-y-6">
+      {/* Centralized Multi-User Storage Banner */}
+      <section className="flex flex-wrap items-center justify-between gap-3 border border-slate-200 bg-white px-5 py-3.5 text-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2.5">
+          <Cloud className="h-4 w-4 text-sky-600" />
+          <div>
+            <span className="font-semibold text-slate-900 dark:text-white">
+              Centralized Workspace Sync:{' '}
+              {workspaceMeta.storageMode === 'cloud-kv'
+                ? 'Cloud KV Connected (Cross-Instance Persistent)'
+                : 'Server Snapshot Active (Live SSE Broadcast)'}
+            </span>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {workspaceMeta.storageMode === 'cloud-kv'
+                ? 'All datasets, joins, calculated formulas, directory users, and report schedules are persisted in shared Cloud KV.'
+                : 'Live updates sync across connected users automatically. On serverless Vercel, add free Upstash Redis / Vercel KV env vars (UPSTASH_REDIS_REST_URL & UPSTASH_REDIS_REST_TOKEN) to persist across cold starts.'}
+            </p>
+          </div>
+        </div>
+        <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+          Rev #{workspaceMeta.revision} · {workspaceMeta.updatedBy || 'system'}
+        </div>
+      </section>
+
       {/* Entra ID / RBAC Identity Switcher & User Directory Management */}
       <section className="border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
@@ -398,6 +422,12 @@ export function GovernanceAndMailer() {
         ) : (
           <div className="mt-4 border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
             Viewer role has read-only access to schedules. Switch to Analyst, Executive, or Admin to create or trigger reports.
+          </div>
+        )}
+
+        {schedError && (
+          <div className="mt-4 border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+            {schedError instanceof Error ? schedError.message : 'Unable to load report schedules.'}
           </div>
         )}
 

@@ -6,15 +6,19 @@ import type {
   CalculatedField,
   CascadingOptions,
   ChartPayloads,
+  ConditionalFormatRule,
+  DataQualityProfileResponse,
   DatasetJoinSpec,
   GridPageResponse,
   KpiSummary,
+  LiveXlsxConnection,
   MailSchedule,
   PivotResponse,
   SavedDatasetView,
   SelectedColumnSpec,
   SemanticModel,
   UserRole,
+  WorkspaceSyncState,
 } from '../types/analytics';
 
 let memorySessionToken: string | null = null;
@@ -54,7 +58,7 @@ async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): 
     contentType.includes('text/html') || rawText.trimStart().toLowerCase().startsWith('<!doctype') || rawText.trimStart().startsWith('<html');
 
   if (!resp.ok) {
-    let message = `Request failed (${resp.status})`;
+    let message = resp.status === 413 ? 'Request entity too large (413)' : `Request failed (${resp.status})`;
     if (!looksLikeHtml && rawText) {
       try {
         const errJson = JSON.parse(rawText) as { error?: string };
@@ -63,7 +67,10 @@ async function apiFetch<T>(url: string, init?: RequestInit, allowRetry = true): 
         // ignore non-json error body
       }
     } else if (looksLikeHtml) {
-      message = `API route (${url}) returned HTML (${resp.status}) instead of JSON. Check backend server or deployment routing.`;
+      message =
+        resp.status === 413
+          ? 'Request payload exceeded the server size limit (413).'
+          : `API route (${url}) returned HTML (${resp.status}) instead of JSON. Check backend server or deployment routing.`;
     }
     throw new Error(message);
   }
@@ -122,6 +129,78 @@ export async function deleteDirectoryUserApi(userId: string): Promise<{ deleted:
   });
 }
 
+export async function fetchWorkspaceState(): Promise<WorkspaceSyncState> {
+  return apiFetch('/api/workspace/state');
+}
+
+export async function updateWorkspaceConfigApi(payload: {
+  selectedModels?: string[];
+  selectedColumns?: SelectedColumnSpec[];
+  joins?: DatasetJoinSpec[];
+  formulas?: CalculatedField[];
+  formattingRules?: ConditionalFormatRule[];
+  liveConnections?: LiveXlsxConnection[];
+}): Promise<{
+  revision: number;
+  updatedAt: string;
+  updatedBy: string;
+  storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  config: WorkspaceSyncState['config'];
+}> {
+  return apiFetch('/api/workspace/config', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function openWorkspaceEventSource(
+  onUpdate: (evt: { revision: number; updatedAt: string; updatedBy: string; eventType: string; storageMode: 'cloud-kv' | 'server-file' | 'memory-only' }) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined' || !memorySessionToken) {
+    return () => {};
+  }
+  const url = `/api/workspace/events?token=${encodeURIComponent(memorySessionToken)}`;
+  const es = new EventSource(url);
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    es.removeEventListener('connected', handleEvent as EventListener);
+    es.removeEventListener('workspace-updated', handleEvent as EventListener);
+    es.removeEventListener('serverless', handleServerless as EventListener);
+    es.onerror = null;
+    es.close();
+  };
+
+  const handleEvent = (e: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(e.data);
+      if (parsed && typeof parsed.revision === 'number') {
+        onUpdate(parsed);
+      }
+    } catch {
+      // ignore malformed event payload
+    }
+  };
+
+  const handleServerless = (e: MessageEvent) => {
+    handleEvent(e);
+    cleanup();
+  };
+
+  es.addEventListener('connected', handleEvent as EventListener);
+  es.addEventListener('workspace-updated', handleEvent as EventListener);
+  es.addEventListener('serverless', handleServerless as EventListener);
+  es.onerror = () => {
+    // Prevent endless SSE reconnect spam if auth rotated or serverless proxy closed the stream;
+    // revision polling in App.tsx continues syncing automatically.
+    cleanup();
+  };
+
+  return cleanup;
+}
+
 export async function fetchSemanticModels(): Promise<{
   models: Array<SemanticModel & { hasAccess: boolean }>;
   datasetStatus?: {
@@ -134,17 +213,156 @@ export async function fetchSemanticModels(): Promise<{
   return apiFetch('/api/powerbi/models');
 }
 
+const MAX_UPLOAD_CHUNK_BYTES = 1_200_000;
+const MAX_UPLOAD_CHUNK_ROWS = 3_000;
+
+function encodeRowsIntoCompactChunks(rows: Array<Record<string, unknown>>): {
+  columns: string[];
+  chunks: unknown[][][];
+} {
+  const capped = rows.slice(0, 50_000);
+  const colSet = new Set<string>();
+  for (const r of capped) {
+    for (const k of Object.keys(r)) {
+      if (!k.startsWith('_') && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+        colSet.add(k);
+      }
+    }
+  }
+  const columns = Array.from(colSet);
+  if (columns.length === 0 || capped.length === 0) {
+    return { columns: [], chunks: [] };
+  }
+
+  const chunks: unknown[][][] = [];
+  let currentBatch: unknown[][] = [];
+  let currentBytes = 1024;
+
+  for (const row of capped) {
+    const tuple: unknown[] = new Array(columns.length);
+    let lastNonNullIdx = -1;
+    for (let i = 0; i < columns.length; i++) {
+      const val = row[columns[i]];
+      if (val !== undefined && val !== null) {
+        tuple[i] = val;
+        lastNonNullIdx = i;
+      } else {
+        tuple[i] = null;
+      }
+    }
+    const trimmedTuple = lastNonNullIdx >= 0 ? tuple.slice(0, lastNonNullIdx + 1) : [];
+    const rowBytes = JSON.stringify(trimmedTuple).length + 2;
+
+    if (
+      currentBatch.length > 0 &&
+      (currentBytes + rowBytes > MAX_UPLOAD_CHUNK_BYTES || currentBatch.length >= MAX_UPLOAD_CHUNK_ROWS)
+    ) {
+      chunks.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 1024;
+    }
+
+    currentBatch.push(trimmedTuple);
+    currentBytes += rowBytes;
+  }
+
+  if (currentBatch.length > 0) {
+    chunks.push(currentBatch);
+  }
+
+  return { columns, chunks };
+}
+
 export async function uploadDatasetFile(payload: {
   datasetName: string;
   rows: Array<Record<string, unknown>>;
-  mode: 'replace' | 'append';
+  mode: 'replace' | 'append' | 'upsert-model' | 'append-model';
+  targetModelId?: string;
+  sheetName?: string;
+  isLiveSync?: boolean;
 }): Promise<{
   modelId: string;
+  revision?: number;
   rowCount: number;
+  modelRowCount?: number;
   datasetLabel: string;
   sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
 }> {
-  return apiFetch('/api/datasets/upload', {
+  const { columns, chunks } = encodeRowsIntoCompactChunks(payload.rows);
+  if (columns.length === 0 || chunks.length === 0) {
+    return apiFetch('/api/datasets/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  let activeModelId = payload.targetModelId;
+  let lastResult: {
+    modelId: string;
+    revision?: number;
+    rowCount: number;
+    modelRowCount?: number;
+    datasetLabel: string;
+    sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  } | null = null;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const res = await apiFetch<{
+      modelId: string;
+      revision?: number;
+      rowCount: number;
+      modelRowCount?: number;
+      datasetLabel: string;
+      sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    }>('/api/datasets/upload', {
+      method: 'POST',
+      body: JSON.stringify({
+        datasetName: payload.datasetName,
+        columns,
+        rowTuples: chunks[idx],
+        mode: idx === 0 ? payload.mode : 'append-model',
+        targetModelId: activeModelId,
+        sheetName: payload.sheetName,
+        isLiveSync: payload.isLiveSync,
+        chunkIndex: idx,
+        totalChunks: chunks.length,
+      }),
+    });
+    activeModelId = res.modelId || activeModelId;
+    lastResult = res;
+  }
+
+  return lastResult!;
+}
+
+export async function syncCloudXlsxUrlApi(payload: {
+  connectionId?: string;
+  name?: string;
+  url: string;
+  sheetName?: string;
+  sheetNames?: string[];
+  syncAllSheets?: boolean;
+  sheetModels?: Record<string, string>;
+  intervalSeconds?: number;
+  mode?: 'replace' | 'append';
+  targetModelId?: string;
+  previousHash?: string;
+  force?: boolean;
+}): Promise<{
+  updated: boolean;
+  revision?: number;
+  modelId?: string;
+  modelIds?: string[];
+  connection?: LiveXlsxConnection;
+  contentHash?: string;
+  availableSheets?: string[];
+  activeSheet?: string;
+  rowCount: number;
+  datasetLabel?: string;
+  sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  sheetsSummary?: Array<{ name: string; modelId: string; rowCount: number }>;
+}> {
+  return apiFetch('/api/datasets/live-url/sync', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -153,6 +371,7 @@ export async function uploadDatasetFile(payload: {
 export async function clearAllDatasets(): Promise<{
   rowCount: number;
   datasetLabel: string;
+  revision?: number;
 }> {
   return apiFetch('/api/datasets/clear', {
     method: 'POST',
@@ -161,6 +380,7 @@ export async function clearAllDatasets(): Promise<{
 
 export async function deleteSemanticModel(modelId: string): Promise<{
   removed: boolean;
+  revision?: number;
   rowCount: number;
   datasetLabel: string;
   sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
@@ -209,6 +429,7 @@ export async function fetchAnalyticsSummary(filters: AnalyticsFilterState): Prom
   charts: ChartPayloads;
   cascading: CascadingOptions;
   insights: AiInsightCard[];
+  datasetRowCount?: number;
 }> {
   return apiFetch('/api/analytics/summary', {
     method: 'POST',
@@ -237,6 +458,7 @@ export async function fetchGridPage(payload: {
   selectedColumns?: SelectedColumnSpec[];
   formulas?: CalculatedField[];
   joins?: DatasetJoinSpec[];
+  groupBy?: string[];
 }): Promise<GridPageResponse> {
   return apiFetch('/api/analytics/grid', {
     method: 'POST',
@@ -244,9 +466,17 @@ export async function fetchGridPage(payload: {
   });
 }
 
+export async function fetchColumnProfile(filters: AnalyticsFilterState): Promise<DataQualityProfileResponse> {
+  return apiFetch('/api/analytics/profile', {
+    method: 'POST',
+    body: JSON.stringify({ filters }),
+  });
+}
+
 export async function fetchArrowStreamBuffer(
   filters: AnalyticsFilterState,
   limit = 25_000,
+  joins?: DatasetJoinSpec[],
   allowRetry = true
 ): Promise<Uint8Array> {
   const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -256,11 +486,11 @@ export async function fetchArrowStreamBuffer(
   const resp = await fetch('/api/analytics/arrow', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ filters, limit }),
+    body: JSON.stringify({ filters, limit, joins }),
   });
   if (resp.status === 401 && allowRetry) {
     await loginSession(currentUserId);
-    return fetchArrowStreamBuffer(filters, limit, false);
+    return fetchArrowStreamBuffer(filters, limit, joins, false);
   }
   if (!resp.ok) {
     throw new Error(`Arrow stream failed (${resp.status})`);
@@ -445,6 +675,7 @@ export async function pullPowerBiServiceData(payload: {
   mode?: 'replace' | 'append';
 }): Promise<{
   modelId: string;
+  revision?: number;
   rowCount: number;
   sourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
   datasetLabel: string;

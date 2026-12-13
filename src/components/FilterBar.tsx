@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Filter, Plus, RotateCcw, Search, X } from 'lucide-react';
+import { fetchSemanticModels } from '../lib/apiClient';
 import { useAnalyticsStore } from '../store/useAnalyticsStore';
 import type { CascadingOptions, FilterCondition, FilterOperator } from '../types/analytics';
 
@@ -20,9 +22,17 @@ const RULE_OPERATORS: Array<{ value: FilterOperator; label: string }> = [
 ];
 
 export function FilterBar({ cascading, availableFields, rightActions }: FilterBarProps) {
+  const user = useAnalyticsStore((s) => s.user);
   const filters = useAnalyticsStore((s) => s.filters);
   const updateFilters = useAnalyticsStore((s) => s.updateFilters);
   const resetFilters = useAnalyticsStore((s) => s.resetFilters);
+
+  const { data: modelsData } = useQuery({
+    queryKey: ['semantic-models', user?.id],
+    queryFn: fetchSemanticModels,
+    enabled: Boolean(user),
+  });
+  const loadedModels = (modelsData?.models || []).filter((m) => m.hasAccess);
 
   const [showRuleBuilder, setShowRuleBuilder] = useState(false);
   const ruleFields = availableFields?.length ? availableFields : DEFAULT_RULE_FIELDS;
@@ -38,6 +48,12 @@ export function FilterBar({ cascading, availableFields, rightActions }: FilterBa
     const current = filters[key];
     const next = current.includes(val) ? current.filter((v) => v !== val) : [...current, val];
     updateFilters({ [key]: next });
+  };
+
+  const toggleModelFilter = (modelId: string) => {
+    const current = filters.modelIds || [];
+    const next = current.includes(modelId) ? current.filter((id) => id !== modelId) : [...current, modelId];
+    updateFilters({ modelIds: next });
   };
 
   const addCustomRule = () => {
@@ -59,6 +75,7 @@ export function FilterBar({ cascading, availableFields, rightActions }: FilterBa
   };
 
   const hasActiveFilters =
+    (filters.modelIds?.length ?? 0) > 0 ||
     filters.cities.length > 0 ||
     filters.verticals.length > 0 ||
     filters.months.length > 0 ||
@@ -136,6 +153,40 @@ export function FilterBar({ cascading, availableFields, rightActions }: FilterBa
           {rightActions}
         </div>
       </div>
+
+      {loadedModels.length > 1 && (
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">Sheets / Models</span>
+          <button
+            type="button"
+            onClick={() => updateFilters({ modelIds: [] })}
+            className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
+              (filters.modelIds?.length ?? 0) === 0
+                ? 'border-emerald-600 bg-emerald-600 text-white'
+                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+            }`}
+          >
+            All ({loadedModels.length})
+          </button>
+          {loadedModels.map((m) => {
+            const active = (filters.modelIds || []).includes(m.id);
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => toggleModelFilter(m.id)}
+                className={`whitespace-nowrap border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  active
+                    ? 'border-sky-600 bg-sky-600 text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                }`}
+              >
+                {m.name} ({m.estimatedRows.toLocaleString('en-IN')})
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {(cities.length > 0 || verticals.length > 0) && (
         <div className="mt-3 flex flex-col gap-2.5 border-t border-slate-100 pt-3 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800">
