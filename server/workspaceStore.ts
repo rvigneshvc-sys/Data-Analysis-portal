@@ -156,6 +156,7 @@ async function kvCommand<T = unknown>(args: Array<string | number>): Promise<T |
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(args),
+      signal: AbortSignal.timeout(3500),
     });
     if (!resp.ok) return null;
     const json = (await resp.json()) as { result?: T };
