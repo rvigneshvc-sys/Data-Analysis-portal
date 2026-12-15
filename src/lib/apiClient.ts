@@ -20,6 +20,14 @@ import type {
   UserRole,
   WorkspaceSyncState,
 } from '../types/analytics';
+import {
+  chunkBackupTuples,
+  clearWorkspaceBackup,
+  hasMeaningfulBackupData,
+  loadBackupSnapshot,
+  saveBackupSnapshot,
+  type LocalWorkspaceBackup,
+} from './workspaceLocalBackup';
 
 let memorySessionToken: string | null = null;
 let currentUserId = 'usr-admin-01';
@@ -163,10 +171,245 @@ export async function updateWorkspaceConfigApi(payload: {
   storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
   config: WorkspaceSyncState['config'];
 }> {
-  return apiFetch('/api/workspace/config', {
+  const res = await apiFetch<{
+    revision: number;
+    updatedAt: string;
+    updatedBy: string;
+    storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+    config: WorkspaceSyncState['config'];
+  }>('/api/workspace/config', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
+  if (res.storageMode !== 'cloud-kv') {
+    scheduleWorkspaceBackup(400);
+  }
+  return res;
+}
+
+export interface WorkspaceSnapshotPageResponse {
+  totalRows: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  columns: string[];
+  rowTuples: unknown[][];
+  revision: number;
+  storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  isCustomDatasetActive?: boolean;
+  activeDatasetLabel?: string;
+  activeSourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
+  savedViews?: SavedDatasetView[];
+  semanticModels?: SemanticModel[];
+  mailSchedules?: MailSchedule[];
+  config?: WorkspaceSyncState['config'];
+}
+
+export async function fetchWorkspaceSnapshotPage(offset = 0, limit = 4000): Promise<WorkspaceSnapshotPageResponse> {
+  return apiFetch(`/api/workspace/snapshot?offset=${encodeURIComponent(String(offset))}&limit=${encodeURIComponent(String(limit))}`);
+}
+
+export async function restoreWorkspaceChunkApi(payload: {
+  mode: 'replace' | 'append-rows';
+  columns: string[];
+  rowTuples: unknown[][];
+  isFinalChunk: boolean;
+  isCustomDatasetActive?: boolean;
+  activeDatasetLabel?: string;
+  activeSourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
+  semanticModels?: SemanticModel[];
+  savedViews?: SavedDatasetView[];
+  mailSchedules?: MailSchedule[];
+  config?: WorkspaceSyncState['config'];
+}): Promise<{
+  restored: boolean;
+  alreadyHydrated?: boolean;
+  partial?: boolean;
+  rowCount?: number;
+  workspaceState?: WorkspaceSyncState;
+}> {
+  return apiFetch('/api/workspace/restore', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+let backupTimer: ReturnType<typeof setTimeout> | null = null;
+let backupGeneration = 0;
+let backupInFlight: Promise<void> | null = null;
+let restoreInFlight: Promise<WorkspaceSyncState | null> | null = null;
+
+export async function clearWorkspaceBackupNow(): Promise<void> {
+  backupGeneration += 1;
+  if (backupTimer) {
+    clearTimeout(backupTimer);
+    backupTimer = null;
+  }
+  await clearWorkspaceBackup();
+}
+
+export async function saveWorkspaceBackupFromServer(): Promise<void> {
+  if (backupInFlight) {
+    return backupInFlight;
+  }
+  const startGen = backupGeneration;
+
+  backupInFlight = (async () => {
+    try {
+      const limit = 4000;
+      const firstPage = await fetchWorkspaceSnapshotPage(0, limit);
+      if (backupGeneration !== startGen) return;
+
+      // Persistent Cloud KV already survives serverless cold resets; avoid extra IndexedDB writes
+      if (firstPage.storageMode === 'cloud-kv') {
+        return;
+      }
+
+      const hasAnyMeta =
+        (firstPage.semanticModels?.length || 0) > 0 ||
+        (firstPage.savedViews?.length || 0) > 0 ||
+        (firstPage.mailSchedules?.length || 0) > 0 ||
+        (firstPage.config?.formulas?.length || 0) > 0;
+
+      // Never wipe an existing local backup if we accidentally hit an unhydrated cold container
+      if (firstPage.totalRows === 0 && !hasAnyMeta) {
+        return;
+      }
+
+      const allTuples: unknown[][] = [...(firstPage.rowTuples || [])];
+      let hasMore = Boolean(firstPage.hasMore);
+      let offset = (firstPage.offset || 0) + (firstPage.rowTuples?.length || 0);
+
+      while (hasMore) {
+        if (backupGeneration !== startGen) return;
+        const nextPage = await fetchWorkspaceSnapshotPage(offset, limit);
+        if (backupGeneration !== startGen) return;
+        if (Array.isArray(nextPage.rowTuples) && nextPage.rowTuples.length > 0) {
+          allTuples.push(...nextPage.rowTuples);
+          offset += nextPage.rowTuples.length;
+          hasMore = Boolean(nextPage.hasMore);
+        } else {
+          hasMore = false;
+        }
+      }
+
+      if (backupGeneration !== startGen) return;
+
+      const snapshot: LocalWorkspaceBackup = {
+        savedAt: new Date().toISOString(),
+        revision: firstPage.revision,
+        columns: firstPage.columns || [],
+        rowTuples: allTuples,
+        isCustomDatasetActive: Boolean(firstPage.isCustomDatasetActive),
+        activeDatasetLabel: firstPage.activeDatasetLabel || 'No dataset loaded',
+        activeSourceColumns: firstPage.activeSourceColumns || [],
+        modelSourceColumnsMap: firstPage.modelSourceColumnsMap || {},
+        semanticModels: firstPage.semanticModels || [],
+        savedViews: firstPage.savedViews || [],
+        mailSchedules: firstPage.mailSchedules || [],
+        config: firstPage.config || {
+          selectedModels: [],
+          selectedColumns: [],
+          joins: [],
+          formulas: [],
+          formattingRules: [],
+          liveConnections: [],
+        },
+      };
+
+      await saveBackupSnapshot(snapshot);
+    } catch {
+      // ignore background backup failures
+    } finally {
+      backupInFlight = null;
+    }
+  })();
+
+  return backupInFlight;
+}
+
+export function scheduleWorkspaceBackup(delayMs = 300): void {
+  if (typeof window === 'undefined') return;
+  if (backupTimer) {
+    clearTimeout(backupTimer);
+  }
+  backupTimer = setTimeout(() => {
+    backupTimer = null;
+    void saveWorkspaceBackupFromServer();
+  }, delayMs);
+}
+
+export async function restoreWorkspaceBackupToServer(): Promise<WorkspaceSyncState | null> {
+  if (restoreInFlight) {
+    return restoreInFlight;
+  }
+
+  restoreInFlight = (async () => {
+    try {
+      const backup = await loadBackupSnapshot();
+      if (!hasMeaningfulBackupData(backup)) {
+        return null;
+      }
+
+      const chunks = chunkBackupTuples(backup.rowTuples);
+      if (chunks.length === 0) {
+        const res = await restoreWorkspaceChunkApi({
+          mode: 'replace',
+          columns: backup.columns,
+          rowTuples: [],
+          isFinalChunk: true,
+          isCustomDatasetActive: backup.isCustomDatasetActive,
+          activeDatasetLabel: backup.activeDatasetLabel,
+          activeSourceColumns: backup.activeSourceColumns,
+          modelSourceColumnsMap: backup.modelSourceColumnsMap,
+          semanticModels: backup.semanticModels,
+          savedViews: backup.savedViews,
+          mailSchedules: backup.mailSchedules,
+          config: backup.config,
+        });
+        return res.workspaceState || null;
+      }
+
+      let finalState: WorkspaceSyncState | null = null;
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const isFinalChunk = idx === chunks.length - 1;
+        const res = await restoreWorkspaceChunkApi({
+          mode: idx === 0 ? 'replace' : 'append-rows',
+          columns: backup.columns,
+          rowTuples: chunks[idx],
+          isFinalChunk,
+          ...(isFinalChunk
+            ? {
+                isCustomDatasetActive: backup.isCustomDatasetActive,
+                activeDatasetLabel: backup.activeDatasetLabel,
+                activeSourceColumns: backup.activeSourceColumns,
+                modelSourceColumnsMap: backup.modelSourceColumnsMap,
+                semanticModels: backup.semanticModels,
+                savedViews: backup.savedViews,
+                mailSchedules: backup.mailSchedules,
+                config: backup.config,
+              }
+            : {}),
+        });
+
+        if (res.alreadyHydrated && res.workspaceState) {
+          return res.workspaceState;
+        }
+        if (isFinalChunk && res.workspaceState) {
+          finalState = res.workspaceState;
+        }
+      }
+      return finalState;
+    } catch {
+      return null;
+    } finally {
+      restoreInFlight = null;
+    }
+  })();
+
+  return restoreInFlight;
 }
 
 export function openWorkspaceEventSource(
@@ -306,10 +549,19 @@ export async function uploadDatasetFile(payload: {
 }> {
   const { columns, chunks } = encodeRowsIntoCompactChunks(payload.rows);
   if (columns.length === 0 || chunks.length === 0) {
-    return apiFetch('/api/datasets/upload', {
+    const res = await apiFetch<{
+      modelId: string;
+      revision?: number;
+      rowCount: number;
+      modelRowCount?: number;
+      datasetLabel: string;
+      sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    }>('/api/datasets/upload', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    scheduleWorkspaceBackup(200);
+    return res;
   }
 
   let activeModelId = payload.targetModelId;
@@ -348,6 +600,7 @@ export async function uploadDatasetFile(payload: {
     lastResult = res;
   }
 
+  scheduleWorkspaceBackup(200);
   return lastResult!;
 }
 
@@ -378,10 +631,27 @@ export async function syncCloudXlsxUrlApi(payload: {
   sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
   sheetsSummary?: Array<{ name: string; modelId: string; rowCount: number }>;
 }> {
-  return apiFetch('/api/datasets/live-url/sync', {
+  const res = await apiFetch<{
+    updated: boolean;
+    revision?: number;
+    modelId?: string;
+    modelIds?: string[];
+    connection?: LiveXlsxConnection;
+    contentHash?: string;
+    availableSheets?: string[];
+    activeSheet?: string;
+    rowCount: number;
+    datasetLabel?: string;
+    sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    sheetsSummary?: Array<{ name: string; modelId: string; rowCount: number }>;
+  }>('/api/datasets/live-url/sync', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  if (res.updated) {
+    scheduleWorkspaceBackup(200);
+  }
+  return res;
 }
 
 export async function clearAllDatasets(): Promise<{
@@ -389,6 +659,7 @@ export async function clearAllDatasets(): Promise<{
   datasetLabel: string;
   revision?: number;
 }> {
+  await clearWorkspaceBackupNow();
   return apiFetch('/api/datasets/clear', {
     method: 'POST',
   });
@@ -401,9 +672,21 @@ export async function deleteSemanticModel(modelId: string): Promise<{
   datasetLabel: string;
   sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
 }> {
-  return apiFetch(`/api/datasets/models/${encodeURIComponent(modelId)}`, {
+  const res = await apiFetch<{
+    removed: boolean;
+    revision?: number;
+    rowCount: number;
+    datasetLabel: string;
+    sourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  }>(`/api/datasets/models/${encodeURIComponent(modelId)}`, {
     method: 'DELETE',
   });
+  if (res.rowCount === 0) {
+    await clearWorkspaceBackupNow();
+  } else {
+    scheduleWorkspaceBackup(250);
+  }
+  return res;
 }
 
 export async function generateDaxPreview(payload: {
@@ -522,16 +805,20 @@ export async function fetchSavedViews(): Promise<{ views: SavedDatasetView[] }> 
 }
 
 export async function saveDatasetView(view: SavedDatasetView): Promise<{ view: SavedDatasetView }> {
-  return apiFetch('/api/views', {
+  const res = await apiFetch<{ view: SavedDatasetView }>('/api/views', {
     method: 'POST',
     body: JSON.stringify(view),
   });
+  scheduleWorkspaceBackup(350);
+  return res;
 }
 
 export async function deleteSavedViewApi(id: string): Promise<{ deleted: boolean }> {
-  return apiFetch(`/api/views/${encodeURIComponent(id)}`, {
+  const res = await apiFetch<{ deleted: boolean }>(`/api/views/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  scheduleWorkspaceBackup(350);
+  return res;
 }
 
 export async function fetchGeminiInsights(filters: AnalyticsFilterState): Promise<{
@@ -571,22 +858,28 @@ export async function createMailScheduleApi(payload: {
   viewId: string;
   columns?: string[];
 }): Promise<{ schedule: MailSchedule }> {
-  return apiFetch('/api/mailer/schedules', {
+  const res = await apiFetch<{ schedule: MailSchedule }>('/api/mailer/schedules', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  scheduleWorkspaceBackup(350);
+  return res;
 }
 
 export async function toggleMailScheduleApi(id: string): Promise<{ schedule: MailSchedule }> {
-  return apiFetch(`/api/mailer/schedules/${encodeURIComponent(id)}/toggle`, {
+  const res = await apiFetch<{ schedule: MailSchedule }>(`/api/mailer/schedules/${encodeURIComponent(id)}/toggle`, {
     method: 'POST',
   });
+  scheduleWorkspaceBackup(350);
+  return res;
 }
 
 export async function deleteMailScheduleApi(id: string): Promise<{ deleted: boolean }> {
-  return apiFetch(`/api/mailer/schedules/${encodeURIComponent(id)}`, {
+  const res = await apiFetch<{ deleted: boolean }>(`/api/mailer/schedules/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  scheduleWorkspaceBackup(350);
+  return res;
 }
 
 export async function runMailScheduleNowApi(id: string): Promise<{
@@ -701,8 +994,20 @@ export async function pullPowerBiServiceData(payload: {
   daxQuery: string;
   previewRows: Array<Record<string, unknown>>;
 }> {
-  return apiFetch('/api/powerbi/service/pull', {
+  const res = await apiFetch<{
+    modelId: string;
+    revision?: number;
+    rowCount: number;
+    sourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    datasetLabel: string;
+    daxQuery: string;
+    previewRows: Array<Record<string, unknown>>;
+  }>('/api/powerbi/service/pull', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  if (res.rowCount > 0) {
+    scheduleWorkspaceBackup(200);
+  }
+  return res;
 }

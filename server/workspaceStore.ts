@@ -36,6 +36,7 @@ export interface PersistedWorkspaceMeta {
   isCustomDatasetActive: boolean;
   activeDatasetLabel: string;
   activeSourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+  modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
   semanticModels: SemanticModel[];
   savedViews: SavedDatasetView[];
   directoryUsers: AuthUser[];
@@ -64,6 +65,7 @@ export interface StateAdapters {
     isCustomDatasetActive: boolean;
     activeDatasetLabel: string;
     activeSourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
     savedViews: SavedDatasetView[];
   };
   hydrateData: (state: {
@@ -71,6 +73,7 @@ export interface StateAdapters {
     isCustomDatasetActive: boolean;
     activeDatasetLabel: string;
     activeSourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+    modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
     savedViews: SavedDatasetView[];
   }) => void;
   exportModels: () => SemanticModel[];
@@ -223,6 +226,7 @@ function applyMetaToMemory(meta: PersistedWorkspaceMeta, rowsOverride?: UnifiedF
     isCustomDatasetActive: Boolean(meta.isCustomDatasetActive),
     activeDatasetLabel: meta.activeDatasetLabel || 'No dataset loaded',
     activeSourceColumns: Array.isArray(meta.activeSourceColumns) ? meta.activeSourceColumns : [],
+    modelSourceColumnsMap: meta.modelSourceColumnsMap || {},
     savedViews: Array.isArray(meta.savedViews) ? meta.savedViews : [],
   });
   adapters.hydrateModels(Array.isArray(meta.semanticModels) ? meta.semanticModels : []);
@@ -398,6 +402,7 @@ export async function persistWorkspace(
     isCustomDatasetActive: dataState.isCustomDatasetActive,
     activeDatasetLabel: dataState.activeDatasetLabel,
     activeSourceColumns: dataState.activeSourceColumns,
+    modelSourceColumnsMap: dataState.modelSourceColumnsMap || {},
     semanticModels: adapters.exportModels(),
     savedViews: dataState.savedViews,
     directoryUsers: authState.directoryUsers,

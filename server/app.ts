@@ -83,9 +83,12 @@ import type {
   ConditionalFormatRule,
   DatasetJoinSpec,
   LiveXlsxConnection,
+  MailSchedule,
   SavedDatasetView,
   SelectedColumnSpec,
+  SemanticModel,
 } from '../src/types/analytics.ts';
+import type { UnifiedFactRow } from './dataEngine.ts';
 
 registerWorkspaceAdapters({
   exportData: exportDataEngineState,
@@ -112,7 +115,11 @@ export function createApp() {
     try {
       const p = req.path;
       const metaOnly = p === '/workspace/revision' || p === '/health' || p === '/workspace/events';
-      const forceRevCheck = p === '/workspace/revision' || p === '/workspace/state';
+      const forceRevCheck =
+        p === '/workspace/revision' ||
+        p === '/workspace/state' ||
+        p === '/workspace/snapshot' ||
+        p === '/workspace/restore';
       await ensureWorkspaceHydrated({ metaOnly, forceRevCheck });
       next();
     } catch (err) {
@@ -179,6 +186,197 @@ export function createApp() {
     });
     const meta = await persistWorkspace(req.user!.email, 'WORKSPACE_CONFIG_UPDATED');
     res.json({ ...meta, config: nextConfig });
+  });
+
+  // Paginated compact columnar snapshot for browser-side resilience on ephemeral serverless runtimes
+  app.get('/api/workspace/snapshot', requireAuth, (req: AuthedRequest, res) => {
+    const meta = getWorkspaceMetadata();
+    const dataState = exportDataEngineState();
+    const totalRows = dataState.datasetRows.length;
+    const offset = Math.max(0, Number(req.query.offset || 0) || 0);
+    const limit = Math.min(5000, Math.max(100, Number(req.query.limit || 4000) || 4000));
+
+    const colSet = new Set<string>();
+    for (const row of dataState.datasetRows) {
+      for (const k of Object.keys(row)) {
+        if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+          colSet.add(k);
+        }
+      }
+    }
+    const columns = Array.from(colSet);
+    const slice = dataState.datasetRows.slice(offset, offset + limit);
+
+    const rowTuples = slice.map((row) => {
+      const tuple: unknown[] = new Array(columns.length);
+      let lastNonNullIdx = -1;
+      for (let i = 0; i < columns.length; i++) {
+        const val = (row as Record<string, unknown>)[columns[i]];
+        if (val !== undefined && val !== null) {
+          tuple[i] = val;
+          lastNonNullIdx = i;
+        } else {
+          tuple[i] = null;
+        }
+      }
+      return lastNonNullIdx >= 0 ? tuple.slice(0, lastNonNullIdx + 1) : [];
+    });
+
+    const basePayload = {
+      totalRows,
+      offset,
+      limit,
+      hasMore: offset + slice.length < totalRows,
+      columns,
+      rowTuples,
+      revision: meta.revision,
+      storageMode: meta.storageMode,
+    };
+
+    if (offset === 0) {
+      res.json({
+        ...basePayload,
+        isCustomDatasetActive: dataState.isCustomDatasetActive,
+        activeDatasetLabel: dataState.activeDatasetLabel,
+        activeSourceColumns: dataState.activeSourceColumns,
+        modelSourceColumnsMap: dataState.modelSourceColumnsMap || {},
+        savedViews: dataState.savedViews,
+        semanticModels: getAllSemanticModels(),
+        mailSchedules: getMailSchedules(),
+        config: getWorkspaceConfig(),
+      });
+      return;
+    }
+
+    res.json(basePayload);
+  });
+
+  // Chunked workspace re-hydration when an ephemeral serverless lambda recycles
+  app.post('/api/workspace/restore', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as {
+      mode?: 'replace' | 'append-rows';
+      columns?: string[];
+      rowTuples?: unknown[][];
+      isFinalChunk?: boolean;
+      isCustomDatasetActive?: boolean;
+      activeDatasetLabel?: string;
+      activeSourceColumns?: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
+      modelSourceColumnsMap?: Record<string, Array<{ name: string; dataType: 'string' | 'number' | 'date' }>>;
+      semanticModels?: SemanticModel[];
+      savedViews?: SavedDatasetView[];
+      mailSchedules?: MailSchedule[];
+      config?: {
+        selectedModels?: string[];
+        selectedColumns?: SelectedColumnSpec[];
+        joins?: DatasetJoinSpec[];
+        formulas?: CalculatedField[];
+        formattingRules?: ConditionalFormatRule[];
+        liveConnections?: LiveXlsxConnection[];
+      };
+    };
+
+    const mode = body.mode === 'append-rows' ? 'append-rows' : 'replace';
+    const currentMeta = getWorkspaceMetadata();
+    if (mode === 'replace' && currentMeta.revision > 0 && currentMeta.eventType !== 'WORKSPACE_INIT') {
+      res.json({
+        restored: false,
+        alreadyHydrated: true,
+        workspaceState: buildWorkspaceStatePayload(req.user!.allowedModels),
+      });
+      return;
+    }
+
+    const columns = Array.isArray(body.columns)
+      ? body.columns.map((c) => String(c || ''))
+      : [];
+    const rowTuples = Array.isArray(body.rowTuples) ? body.rowTuples : [];
+
+    const decodedRows: UnifiedFactRow[] = [];
+    if (columns.length > 0 && rowTuples.length > 0) {
+      for (const tuple of rowTuples) {
+        if (!Array.isArray(tuple)) continue;
+        const obj = Object.create(null) as Record<string, unknown>;
+        for (let i = 0; i < columns.length; i++) {
+          const colName = columns[i];
+          if (!colName || colName === '__proto__' || colName === 'constructor' || colName === 'prototype') {
+            continue;
+          }
+          if (tuple[i] !== undefined && tuple[i] !== null) {
+            obj[colName] = tuple[i];
+          }
+        }
+        decodedRows.push(obj as UnifiedFactRow);
+      }
+    }
+
+    const prevData = exportDataEngineState();
+    const nextRows = mode === 'append-rows' ? [...prevData.datasetRows, ...decodedRows] : decodedRows;
+    const isFinalChunk = body.isFinalChunk !== false;
+
+    if (!isFinalChunk) {
+      hydrateDataEngineState({
+        datasetRows: nextRows,
+        isCustomDatasetActive: nextRows.length > 0,
+        activeDatasetLabel: prevData.activeDatasetLabel,
+        activeSourceColumns: prevData.activeSourceColumns,
+        modelSourceColumnsMap: prevData.modelSourceColumnsMap,
+        savedViews: prevData.savedViews,
+      });
+      res.json({
+        restored: false,
+        partial: true,
+        rowCount: nextRows.length,
+      });
+      return;
+    }
+
+    hydrateDataEngineState({
+      datasetRows: nextRows,
+      isCustomDatasetActive:
+        typeof body.isCustomDatasetActive === 'boolean' ? body.isCustomDatasetActive : nextRows.length > 0,
+      activeDatasetLabel:
+        body.activeDatasetLabel ||
+        (nextRows.length > 0 ? `Active Workspace (${nextRows.length.toLocaleString()} rows)` : 'No dataset loaded'),
+      activeSourceColumns: Array.isArray(body.activeSourceColumns) ? body.activeSourceColumns : [],
+      modelSourceColumnsMap:
+        body.modelSourceColumnsMap && typeof body.modelSourceColumnsMap === 'object'
+          ? body.modelSourceColumnsMap
+          : {},
+      savedViews: Array.isArray(body.savedViews) ? body.savedViews : [],
+    });
+
+    if (Array.isArray(body.semanticModels)) {
+      hydrateSemanticModels(body.semanticModels);
+    }
+    if (Array.isArray(body.mailSchedules)) {
+      hydrateMailSchedules(body.mailSchedules);
+    }
+    if (body.config && typeof body.config === 'object') {
+      setWorkspaceConfig({
+        selectedModels: Array.isArray(body.config.selectedModels) ? body.config.selectedModels : undefined,
+        selectedColumns: Array.isArray(body.config.selectedColumns) ? body.config.selectedColumns : undefined,
+        joins: Array.isArray(body.config.joins) ? body.config.joins : undefined,
+        formulas: Array.isArray(body.config.formulas) ? body.config.formulas : undefined,
+        formattingRules: Array.isArray(body.config.formattingRules) ? body.config.formattingRules : undefined,
+        liveConnections: Array.isArray(body.config.liveConnections) ? body.config.liveConnections : undefined,
+      });
+    }
+
+    recordAuditLog({
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'WORKSPACE_RESTORED',
+      resource: 'Serverless Session',
+      details: `Re-hydrated ${nextRows.length.toLocaleString()} rows and workspace models after cold container start`,
+      status: 'SUCCESS',
+    });
+
+    await persistWorkspace(req.user!.email, 'WORKSPACE_RESTORED', { dataChanged: true });
+
+    res.json({
+      restored: true,
+      workspaceState: buildWorkspaceStatePayload(req.user!.allowedModels),
+    });
   });
 
   app.get('/api/workspace/events', requireAuth, (req: AuthedRequest, res) => {

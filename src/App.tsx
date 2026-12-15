@@ -15,7 +15,15 @@ import { FormulaAndGridWorkbench } from './components/FormulaAndGridWorkbench';
 import { GovernanceAndMailer } from './components/GovernanceAndMailer';
 import { PowerBiGetDataModal } from './components/PowerBiGetDataModal';
 import { SemanticModelBuilder } from './components/SemanticModelBuilder';
-import { fetchWorkspaceRevision, fetchWorkspaceState, loginSession, openWorkspaceEventSource } from './lib/apiClient';
+import {
+  clearWorkspaceBackupNow,
+  fetchWorkspaceRevision,
+  fetchWorkspaceState,
+  loginSession,
+  openWorkspaceEventSource,
+  restoreWorkspaceBackupToServer,
+  scheduleWorkspaceBackup,
+} from './lib/apiClient';
 import { hydrateSavedLocalHandles, pollDueLiveConnections } from './lib/liveXlsxManager';
 import { useAnalyticsStore, type PortalSection } from './store/useAnalyticsStore';
 
@@ -76,6 +84,21 @@ function PortalShell() {
           if (!forceRefresh) {
             const revMeta = await fetchWorkspaceRevision();
             inFlightSyncRef.lastRunAt = Date.now();
+
+            if (
+              revMeta.storageMode !== 'cloud-kv' &&
+              revMeta.revision === 0 &&
+              revMeta.eventType === 'WORKSPACE_INIT' &&
+              currentRev > 0
+            ) {
+              const restored = await restoreWorkspaceBackupToServer();
+              if (restored) {
+                applyRemoteWorkspace(restored);
+                queryClient.invalidateQueries();
+              }
+              return;
+            }
+
             if (revMeta.revision === currentRev) {
               useAnalyticsStore.getState().setWorkspaceMeta({
                 revision: revMeta.revision,
@@ -90,9 +113,39 @@ function PortalShell() {
 
           const remote = await fetchWorkspaceState();
           inFlightSyncRef.lastRunAt = Date.now();
+
+          if (remote.eventType === 'DATASET_CLEARED') {
+            await clearWorkspaceBackupNow();
+            if (forceRefresh || remote.revision !== currentRev) {
+              applyRemoteWorkspace(remote);
+              queryClient.invalidateQueries();
+            }
+            return;
+          }
+
+          if (
+            remote.storageMode !== 'cloud-kv' &&
+            remote.revision === 0 &&
+            remote.eventType === 'WORKSPACE_INIT' &&
+            remote.datasetStatus.rowCount === 0
+          ) {
+            const restored = await restoreWorkspaceBackupToServer();
+            if (restored) {
+              applyRemoteWorkspace(restored);
+              queryClient.invalidateQueries();
+              return;
+            }
+            if (currentRev > 0 && !forceRefresh) {
+              return;
+            }
+          }
+
           if (forceRefresh || remote.revision !== currentRev) {
             applyRemoteWorkspace(remote);
             queryClient.invalidateQueries();
+            if (remote.storageMode !== 'cloud-kv' && remote.datasetStatus.rowCount > 0) {
+              scheduleWorkspaceBackup(1000);
+            }
           }
         } catch {
           // ignore transient sync errors
@@ -112,7 +165,29 @@ function PortalShell() {
     loginSession('usr-admin-01')
       .then(async (res) => {
         if (res.workspaceState) {
-          applyRemoteWorkspace(res.workspaceState);
+          if (res.workspaceState.eventType === 'DATASET_CLEARED') {
+            await clearWorkspaceBackupNow();
+            applyRemoteWorkspace(res.workspaceState);
+          } else if (
+            res.workspaceState.storageMode !== 'cloud-kv' &&
+            res.workspaceState.revision === 0 &&
+            res.workspaceState.eventType === 'WORKSPACE_INIT' &&
+            res.workspaceState.datasetStatus.rowCount === 0
+          ) {
+            const restored = await restoreWorkspaceBackupToServer();
+            applyRemoteWorkspace(restored || res.workspaceState);
+            if (restored) {
+              queryClient.invalidateQueries();
+            }
+          } else {
+            applyRemoteWorkspace(res.workspaceState);
+            if (
+              res.workspaceState.storageMode !== 'cloud-kv' &&
+              res.workspaceState.datasetStatus.rowCount > 0
+            ) {
+              scheduleWorkspaceBackup(800);
+            }
+          }
           inFlightSyncRef.lastRunAt = Date.now();
           setUser(res.user);
         } else {
