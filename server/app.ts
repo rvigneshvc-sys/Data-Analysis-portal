@@ -108,9 +108,12 @@ export function createApp() {
     res.setHeader('Expires', '0');
     next();
   });
-  app.use('/api', async (_req, _res, next) => {
+  app.use('/api', async (req, _res, next) => {
     try {
-      await ensureWorkspaceHydrated();
+      const p = req.path;
+      const metaOnly = p === '/workspace/revision' || p === '/health' || p === '/workspace/events';
+      const forceRevCheck = p === '/workspace/revision' || p === '/workspace/state';
+      await ensureWorkspaceHydrated({ metaOnly, forceRevCheck });
       next();
     } catch (err) {
       next(err);
@@ -131,22 +134,30 @@ export function createApp() {
     });
   });
 
-  // Centralized Workspace Sync & Live SSE Broadcast
-  app.get('/api/workspace/state', requireAuth, (req: AuthedRequest, res) => {
+  const buildWorkspaceStatePayload = (allowed: string[]) => {
     const meta = getWorkspaceMetadata();
-    const allowed = req.user!.allowedModels;
     const hasWildcard = allowed.includes('*');
     const models = getAllSemanticModels().map((m) => ({
       ...m,
       hasAccess: hasWildcard || allowed.includes(m.id),
     }));
-    res.json({
+    return {
       ...meta,
       datasetStatus: getDatasetStatus(),
       models,
       views: getSavedViews(),
       config: getWorkspaceConfig(),
-    });
+    };
+  };
+
+  // Lightweight revision endpoint for fast serverless polling (~120 bytes)
+  app.get('/api/workspace/revision', requireAuth, (_req: AuthedRequest, res) => {
+    res.json(getWorkspaceMetadata());
+  });
+
+  // Centralized Workspace Sync & Live SSE Broadcast
+  app.get('/api/workspace/state', requireAuth, (req: AuthedRequest, res) => {
+    res.json(buildWorkspaceStatePayload(req.user!.allowedModels));
   });
 
   app.put('/api/workspace/config', requireAuth, requireRole(['Admin', 'Executive', 'Analyst']), async (req: AuthedRequest, res) => {
@@ -229,7 +240,11 @@ export function createApp() {
       status: 'SUCCESS',
     });
 
-    res.json({ token, user });
+    res.json({
+      token,
+      user,
+      workspaceState: buildWorkspaceStatePayload(user.allowedModels),
+    });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -407,7 +422,7 @@ export function createApp() {
 
     if (!isFinalChunk) {
       if (process.env.VERCEL === '1') {
-        await persistWorkspace(req.user!.email, 'DATASET_UPLOAD_CHUNK').catch(() => {});
+        await persistWorkspace(req.user!.email, 'DATASET_UPLOAD_CHUNK', { dataChanged: true }).catch(() => {});
       }
       res.json({
         modelId,
@@ -493,7 +508,7 @@ export function createApp() {
       status: 'SUCCESS',
     });
 
-    const meta = await persistWorkspace(req.user!.email, auditAction);
+    const meta = await persistWorkspace(req.user!.email, auditAction, { dataChanged: true });
 
     res.json({
       modelId,
@@ -751,7 +766,7 @@ export function createApp() {
         status: 'SUCCESS',
       });
 
-      const meta = await persistWorkspace(req.user!.email, 'XLSX_LIVE_URL_SYNC');
+      const meta = await persistWorkspace(req.user!.email, 'XLSX_LIVE_URL_SYNC', { dataChanged: true });
 
       res.json({
         updated: true,
@@ -786,7 +801,7 @@ export function createApp() {
       details: 'Cleared all active rows, semantic models, and saved views',
       status: 'SUCCESS',
     });
-    const meta = await persistWorkspace(req.user!.email, 'DATASET_CLEARED');
+    const meta = await persistWorkspace(req.user!.email, 'DATASET_CLEARED', { dataChanged: true });
     res.json({ ...cleared, revision: meta.revision });
   };
 
@@ -845,7 +860,7 @@ export function createApp() {
       details: `Removed model and purged its rows (${remaining.rowCount.toLocaleString()} rows remaining)`,
       status: 'SUCCESS',
     });
-    const meta = await persistWorkspace(req.user!.email, 'MODEL_REMOVED');
+    const meta = await persistWorkspace(req.user!.email, 'MODEL_REMOVED', { dataChanged: true });
     res.json({ removed: true, revision: meta.revision, ...remaining });
   });
 
@@ -1056,7 +1071,7 @@ export function createApp() {
         status: 'SUCCESS',
       });
 
-      const meta = await persistWorkspace(req.user!.email, 'POWERBI_PULL');
+      const meta = await persistWorkspace(req.user!.email, 'POWERBI_PULL', { dataChanged: true });
 
       res.json({
         modelId,

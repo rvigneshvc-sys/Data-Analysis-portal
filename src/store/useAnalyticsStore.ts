@@ -17,6 +17,7 @@ export interface WorkspaceMetaState {
   updatedAt: string;
   updatedBy: string;
   storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  supportsSse?: boolean;
 }
 
 interface AnalyticsState {
@@ -176,6 +177,7 @@ export const useAnalyticsStore = create<AnalyticsState>((set) => ({
           updatedAt: remote.updatedAt,
           updatedBy: remote.updatedBy,
           storageMode: remote.storageMode,
+          supportsSse: remote.supportsSse ?? state.workspaceMeta.supportsSse,
         },
       };
     }),

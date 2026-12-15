@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type {
   AuditLogEntry,
   AuthUser,
@@ -26,12 +27,12 @@ export interface WorkspaceConfigPayload {
   liveConnections: LiveXlsxConnection[];
 }
 
-export interface PersistedWorkspaceSnapshot {
+export interface PersistedWorkspaceMeta {
   revision: number;
+  dataRevision?: number;
   updatedAt: string;
   updatedBy: string;
   lastEvent: string;
-  datasetRows: UnifiedFactRow[];
   isCustomDatasetActive: boolean;
   activeDatasetLabel: string;
   activeSourceColumns: Array<{ name: string; dataType: 'string' | 'number' | 'date' }>;
@@ -43,12 +44,18 @@ export interface PersistedWorkspaceSnapshot {
   config: WorkspaceConfigPayload;
 }
 
+export interface PersistedWorkspaceSnapshot extends PersistedWorkspaceMeta {
+  datasetRows: UnifiedFactRow[];
+}
+
 export interface WorkspaceBroadcastEvent {
   revision: number;
+  dataRevision: number;
   updatedAt: string;
   updatedBy: string;
   eventType: string;
   storageMode: WorkspaceStorageMode;
+  supportsSse: boolean;
 }
 
 export interface StateAdapters {
@@ -85,17 +92,22 @@ const DEFAULT_CONFIG: WorkspaceConfigPayload = {
 
 const WORKSPACE_KEY = process.env.WORKSPACE_STORAGE_KEY || 'enterprise_analytics:workspace:v1';
 const WORKSPACE_REV_KEY = `${WORKSPACE_KEY}:rev`;
+const WORKSPACE_META_KEY = `${WORKSPACE_KEY}:meta`;
+const WORKSPACE_DATA_KEY = `${WORKSPACE_KEY}:data`;
+const KV_RECHECK_TTL_MS = 2500;
 
 const emitter = new EventEmitter();
 emitter.setMaxListeners(100);
 
 let adapters: StateAdapters | null = null;
 let revision = 0;
+let dataRevision = 0;
 let updatedAt = new Date().toISOString();
 let updatedBy = 'system';
 let lastEvent = 'WORKSPACE_INIT';
 let sharedConfig: WorkspaceConfigPayload = { ...DEFAULT_CONFIG };
 let hydratedOnce = false;
+let dataHydrated = false;
 let lastKvCheckAt = 0;
 let hydratePromise: Promise<void> | null = null;
 let activeStorageMode: WorkspaceStorageMode = 'memory-only';
@@ -113,6 +125,24 @@ function getLocalSnapshotPaths(): string[] {
   const cwdPath = path.join(process.cwd(), '.workspace-data', 'workspace.json');
   const tmpPath = '/tmp/enterprise-analytics-workspace.json';
   return process.env.VERCEL ? [tmpPath] : [cwdPath, tmpPath];
+}
+
+function encodeCompressedRows(rows: UnifiedFactRow[]): string {
+  const json = JSON.stringify(rows);
+  const gz = zlib.gzipSync(json, { level: 6 });
+  return `gz:${gz.toString('base64')}`;
+}
+
+function decodeCompressedRows(raw: string | null): UnifiedFactRow[] {
+  if (!raw) return [];
+  if (raw.startsWith('gz:')) {
+    const buf = Buffer.from(raw.slice(3), 'base64');
+    const json = zlib.gunzipSync(buf).toString('utf8');
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? (parsed as UnifiedFactRow[]) : [];
+  }
+  const parsed = JSON.parse(raw);
+  return Array.isArray(parsed) ? (parsed as UnifiedFactRow[]) : [];
 }
 
 async function kvCommand<T = unknown>(args: Array<string | number>): Promise<T | null> {
@@ -168,50 +198,62 @@ async function writeSnapshotToDisk(snapshot: PersistedWorkspaceSnapshot): Promis
   return false;
 }
 
-function applySnapshotToMemory(snapshot: PersistedWorkspaceSnapshot): void {
+function applyMetaToMemory(meta: PersistedWorkspaceMeta, rowsOverride?: UnifiedFactRow[]): void {
   if (!adapters) return;
-  revision = snapshot.revision || 0;
-  updatedAt = snapshot.updatedAt || new Date().toISOString();
-  updatedBy = snapshot.updatedBy || 'system';
-  lastEvent = snapshot.lastEvent || 'HYDRATED';
+  revision = meta.revision || 0;
+  if (typeof meta.dataRevision === 'number') {
+    dataRevision = meta.dataRevision;
+  }
+  updatedAt = meta.updatedAt || new Date().toISOString();
+  updatedBy = meta.updatedBy || 'system';
+  lastEvent = meta.lastEvent || 'HYDRATED';
   sharedConfig = {
-    selectedModels: Array.isArray(snapshot.config?.selectedModels) ? snapshot.config.selectedModels : [],
-    selectedColumns: Array.isArray(snapshot.config?.selectedColumns) ? snapshot.config.selectedColumns : [],
-    joins: Array.isArray(snapshot.config?.joins) ? snapshot.config.joins : [],
-    formulas: Array.isArray(snapshot.config?.formulas) ? snapshot.config.formulas : [],
-    formattingRules: Array.isArray(snapshot.config?.formattingRules) ? snapshot.config.formattingRules : [],
-    liveConnections: Array.isArray(snapshot.config?.liveConnections) ? snapshot.config.liveConnections : [],
+    selectedModels: Array.isArray(meta.config?.selectedModels) ? meta.config.selectedModels : [],
+    selectedColumns: Array.isArray(meta.config?.selectedColumns) ? meta.config.selectedColumns : [],
+    joins: Array.isArray(meta.config?.joins) ? meta.config.joins : [],
+    formulas: Array.isArray(meta.config?.formulas) ? meta.config.formulas : [],
+    formattingRules: Array.isArray(meta.config?.formattingRules) ? meta.config.formattingRules : [],
+    liveConnections: Array.isArray(meta.config?.liveConnections) ? meta.config.liveConnections : [],
   };
 
+  const currentData = adapters.exportData();
   adapters.hydrateData({
-    datasetRows: Array.isArray(snapshot.datasetRows) ? snapshot.datasetRows : [],
-    isCustomDatasetActive: Boolean(snapshot.isCustomDatasetActive),
-    activeDatasetLabel: snapshot.activeDatasetLabel || 'No dataset loaded',
-    activeSourceColumns: Array.isArray(snapshot.activeSourceColumns) ? snapshot.activeSourceColumns : [],
-    savedViews: Array.isArray(snapshot.savedViews) ? snapshot.savedViews : [],
+    datasetRows: rowsOverride !== undefined ? rowsOverride : currentData.datasetRows,
+    isCustomDatasetActive: Boolean(meta.isCustomDatasetActive),
+    activeDatasetLabel: meta.activeDatasetLabel || 'No dataset loaded',
+    activeSourceColumns: Array.isArray(meta.activeSourceColumns) ? meta.activeSourceColumns : [],
+    savedViews: Array.isArray(meta.savedViews) ? meta.savedViews : [],
   });
-  adapters.hydrateModels(Array.isArray(snapshot.semanticModels) ? snapshot.semanticModels : []);
+  adapters.hydrateModels(Array.isArray(meta.semanticModels) ? meta.semanticModels : []);
   adapters.hydrateAuth({
-    directoryUsers: Array.isArray(snapshot.directoryUsers) ? snapshot.directoryUsers : undefined,
-    auditLogs: Array.isArray(snapshot.auditLogs) ? snapshot.auditLogs : undefined,
+    directoryUsers: Array.isArray(meta.directoryUsers) ? meta.directoryUsers : undefined,
+    auditLogs: Array.isArray(meta.auditLogs) ? meta.auditLogs : undefined,
   });
-  adapters.hydrateMailer(Array.isArray(snapshot.mailSchedules) ? snapshot.mailSchedules : []);
+  adapters.hydrateMailer(Array.isArray(meta.mailSchedules) ? meta.mailSchedules : []);
 }
 
 export function registerWorkspaceAdapters(nextAdapters: StateAdapters): void {
   adapters = nextAdapters;
 }
 
-export async function ensureWorkspaceHydrated(): Promise<void> {
+export async function ensureWorkspaceHydrated(options?: {
+  metaOnly?: boolean;
+  forceRevCheck?: boolean;
+}): Promise<void> {
   if (!adapters) return;
 
   const kv = getKvCredentials();
   const now = Date.now();
+  const needData = !options?.metaOnly;
 
   if (kv) {
     activeStorageMode = 'cloud-kv';
-    // Check remote revision at most every 1200ms across serverless instances
-    if (hydratedOnce && now - lastKvCheckAt < 1200) {
+    if (
+      hydratedOnce &&
+      (!needData || dataHydrated) &&
+      !options?.forceRevCheck &&
+      now - lastKvCheckAt < KV_RECHECK_TTL_MS
+    ) {
       return;
     }
   } else if (hydratedOnce) {
@@ -220,35 +262,91 @@ export async function ensureWorkspaceHydrated(): Promise<void> {
 
   if (hydratePromise) {
     await hydratePromise;
-    return;
+    if (!kv || !needData || dataHydrated) {
+      return;
+    }
   }
 
   hydratePromise = (async () => {
     try {
       if (kv) {
         lastKvCheckAt = Date.now();
-        const remoteRevRaw = await kvCommand<string | number>(['GET', WORKSPACE_REV_KEY]);
-        const remoteRev = remoteRevRaw !== null ? Number(remoteRevRaw) : 0;
-        if (hydratedOnce && remoteRev <= revision) {
-          return;
-        }
-        const rawSnapshot = await kvCommand<string>(['GET', WORKSPACE_KEY]);
-        if (rawSnapshot) {
-          const parsed = JSON.parse(rawSnapshot) as PersistedWorkspaceSnapshot;
-          if (parsed && (parsed.revision > revision || !hydratedOnce)) {
-            applySnapshotToMemory(parsed);
+
+        // Cold start: fetch meta and (if needed) compressed data in parallel
+        if (!hydratedOnce) {
+          const [rawMeta, rawData] = await Promise.all([
+            kvCommand<string>(['GET', WORKSPACE_META_KEY]),
+            needData ? kvCommand<string>(['GET', WORKSPACE_DATA_KEY]) : Promise.resolve(null),
+          ]);
+
+          if (rawMeta) {
+            const parsedMeta = JSON.parse(rawMeta) as PersistedWorkspaceMeta;
+            const rows = needData ? decodeCompressedRows(rawData) : undefined;
+            applyMetaToMemory(parsedMeta, rows);
+            hydratedOnce = true;
+            if (needData) dataHydrated = true;
+            return;
+          }
+
+          // Backward-compatible fallback to legacy monolithic snapshot key
+          const rawLegacy = await kvCommand<string>(['GET', WORKSPACE_KEY]);
+          if (rawLegacy) {
+            const parsed = JSON.parse(rawLegacy) as PersistedWorkspaceSnapshot;
+            if (parsed) {
+              applyMetaToMemory(parsed, Array.isArray(parsed.datasetRows) ? parsed.datasetRows : []);
+              dataHydrated = true;
+            }
           }
           hydratedOnce = true;
+          if (needData) dataHydrated = true;
           return;
         }
+
+        // Warm instance: fast 1-command revision check
+        const remoteRevRaw = await kvCommand<string | number>(['GET', WORKSPACE_REV_KEY]);
+        const remoteRev = remoteRevRaw !== null ? Number(remoteRevRaw) : 0;
+
+        if (remoteRev <= revision && (!needData || dataHydrated)) {
+          return;
+        }
+
+        const rawMeta = await kvCommand<string>(['GET', WORKSPACE_META_KEY]);
+        if (rawMeta) {
+          const parsedMeta = JSON.parse(rawMeta) as PersistedWorkspaceMeta;
+          const remoteDataRev = typeof parsedMeta.dataRevision === 'number' ? parsedMeta.dataRevision : parsedMeta.revision;
+          const shouldFetchData = needData && (!dataHydrated || remoteDataRev !== dataRevision);
+
+          let rows: UnifiedFactRow[] | undefined;
+          if (shouldFetchData) {
+            const rawData = await kvCommand<string>(['GET', WORKSPACE_DATA_KEY]);
+            rows = decodeCompressedRows(rawData);
+            dataHydrated = true;
+          }
+          if (parsedMeta.revision > revision || shouldFetchData) {
+            applyMetaToMemory(parsedMeta, rows);
+          }
+          return;
+        }
+
+        // Legacy fallback if remote only has WORKSPACE_KEY
+        const rawLegacy = await kvCommand<string>(['GET', WORKSPACE_KEY]);
+        if (rawLegacy) {
+          const parsed = JSON.parse(rawLegacy) as PersistedWorkspaceSnapshot;
+          if (parsed && (parsed.revision > revision || (needData && !dataHydrated))) {
+            applyMetaToMemory(parsed, Array.isArray(parsed.datasetRows) ? parsed.datasetRows : []);
+            dataHydrated = true;
+          }
+        }
+        return;
       }
 
       if (!hydratedOnce) {
         const diskSnapshot = await readSnapshotFromDisk();
         if (diskSnapshot) {
-          applySnapshotToMemory(diskSnapshot);
+          applyMetaToMemory(diskSnapshot, Array.isArray(diskSnapshot.datasetRows) ? diskSnapshot.datasetRows : []);
         }
         hydratedOnce = true;
+        dataHydrated = true;
       }
     } finally {
       hydratePromise = null;
@@ -258,33 +356,44 @@ export async function ensureWorkspaceHydrated(): Promise<void> {
   await hydratePromise;
 }
 
-export async function persistWorkspace(actorEmail: string, eventType: string): Promise<WorkspaceBroadcastEvent> {
+export async function persistWorkspace(
+  actorEmail: string,
+  eventType: string,
+  options?: { dataChanged?: boolean }
+): Promise<WorkspaceBroadcastEvent> {
   if (!adapters) {
     return {
       revision,
+      dataRevision,
       updatedAt,
       updatedBy,
       eventType,
       storageMode: activeStorageMode,
+      supportsSse: process.env.VERCEL !== '1',
     };
   }
 
+  const dataChanged = Boolean(options?.dataChanged);
   revision += 1;
+  if (dataChanged) {
+    dataRevision += 1;
+  }
   updatedAt = new Date().toISOString();
   updatedBy = actorEmail || 'system';
   lastEvent = eventType;
   hydratedOnce = true;
+  if (dataChanged) dataHydrated = true;
   lastKvCheckAt = Date.now();
 
   const dataState = adapters.exportData();
   const authState = adapters.exportAuth();
 
-  const snapshot: PersistedWorkspaceSnapshot = {
+  const metaPayload: PersistedWorkspaceMeta = {
     revision,
+    dataRevision,
     updatedAt,
     updatedBy,
     lastEvent,
-    datasetRows: dataState.datasetRows,
     isCustomDatasetActive: dataState.isCustomDatasetActive,
     activeDatasetLabel: dataState.activeDatasetLabel,
     activeSourceColumns: dataState.activeSourceColumns,
@@ -297,27 +406,42 @@ export async function persistWorkspace(actorEmail: string, eventType: string): P
   };
 
   const kv = getKvCredentials();
+  let wroteToKv = false;
   if (kv) {
     try {
-      const serialized = JSON.stringify(snapshot);
-      await Promise.all([
-        kvCommand(['SET', WORKSPACE_KEY, serialized]),
+      const serializedMeta = JSON.stringify(metaPayload);
+      const kvWrites: Array<Promise<unknown>> = [
+        kvCommand(['SET', WORKSPACE_META_KEY, serializedMeta]),
         kvCommand(['SET', WORKSPACE_REV_KEY, String(revision)]),
-      ]);
+      ];
+      if (dataChanged) {
+        kvWrites.push(kvCommand(['SET', WORKSPACE_DATA_KEY, encodeCompressedRows(dataState.datasetRows)]));
+      }
+      await Promise.all(kvWrites);
       activeStorageMode = 'cloud-kv';
+      wroteToKv = true;
     } catch {
       // Fallback safely to disk/memory if cloud KV item size limit is exceeded
     }
   }
 
-  await writeSnapshotToDisk(snapshot);
+  // Skip slow full-dataset /tmp serialization on Vercel when Cloud KV already persisted the state
+  if (!(wroteToKv && process.env.VERCEL === '1')) {
+    const snapshot: PersistedWorkspaceSnapshot = {
+      ...metaPayload,
+      datasetRows: dataState.datasetRows,
+    };
+    await writeSnapshotToDisk(snapshot);
+  }
 
   const eventPayload: WorkspaceBroadcastEvent = {
     revision,
+    dataRevision,
     updatedAt,
     updatedBy,
     eventType,
     storageMode: activeStorageMode,
+    supportsSse: process.env.VERCEL !== '1',
   };
   emitter.emit('workspace-update', eventPayload);
   return eventPayload;
@@ -362,10 +486,12 @@ export function getWorkspaceMetadata(): WorkspaceBroadcastEvent {
   if (kv) activeStorageMode = 'cloud-kv';
   return {
     revision,
+    dataRevision,
     updatedAt,
     updatedBy,
     eventType: lastEvent,
     storageMode: activeStorageMode,
+    supportsSse: process.env.VERCEL !== '1',
   };
 }
 
@@ -375,3 +501,4 @@ export function subscribeWorkspaceEvents(listener: (event: WorkspaceBroadcastEve
     emitter.off('workspace-update', listener);
   };
 }
+

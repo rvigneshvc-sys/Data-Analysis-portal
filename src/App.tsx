@@ -15,7 +15,7 @@ import { FormulaAndGridWorkbench } from './components/FormulaAndGridWorkbench';
 import { GovernanceAndMailer } from './components/GovernanceAndMailer';
 import { PowerBiGetDataModal } from './components/PowerBiGetDataModal';
 import { SemanticModelBuilder } from './components/SemanticModelBuilder';
-import { fetchWorkspaceState, loginSession, openWorkspaceEventSource } from './lib/apiClient';
+import { fetchWorkspaceRevision, fetchWorkspaceState, loginSession, openWorkspaceEventSource } from './lib/apiClient';
 import { hydrateSavedLocalHandles, pollDueLiveConnections } from './lib/liveXlsxManager';
 import { useAnalyticsStore, type PortalSection } from './store/useAnalyticsStore';
 
@@ -57,35 +57,72 @@ function PortalShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const inFlightSyncRef = useState<{ promise: Promise<void> | null; lastRunAt: number }>({
+    promise: null,
+    lastRunAt: 0,
+  })[0];
 
   const syncWorkspaceNow = useCallback(
     async (forceRefresh = false) => {
-      try {
-        setSyncing(true);
-        const remote = await fetchWorkspaceState();
-        const currentRev = useAnalyticsStore.getState().workspaceMeta.revision;
-        if (forceRefresh || remote.revision !== currentRev) {
-          applyRemoteWorkspace(remote);
-          queryClient.invalidateQueries();
-        }
-      } catch {
-        // ignore transient sync errors
-      } finally {
-        setSyncing(false);
+      if (inFlightSyncRef.promise) {
+        return inFlightSyncRef.promise;
       }
+
+      const run = (async () => {
+        try {
+          setSyncing(true);
+          const currentRev = useAnalyticsStore.getState().workspaceMeta.revision;
+
+          if (!forceRefresh) {
+            const revMeta = await fetchWorkspaceRevision();
+            inFlightSyncRef.lastRunAt = Date.now();
+            if (revMeta.revision === currentRev) {
+              useAnalyticsStore.getState().setWorkspaceMeta({
+                revision: revMeta.revision,
+                updatedAt: revMeta.updatedAt,
+                updatedBy: revMeta.updatedBy,
+                storageMode: revMeta.storageMode,
+                supportsSse: revMeta.supportsSse,
+              });
+              return;
+            }
+          }
+
+          const remote = await fetchWorkspaceState();
+          inFlightSyncRef.lastRunAt = Date.now();
+          if (forceRefresh || remote.revision !== currentRev) {
+            applyRemoteWorkspace(remote);
+            queryClient.invalidateQueries();
+          }
+        } catch {
+          // ignore transient sync errors
+        } finally {
+          setSyncing(false);
+          inFlightSyncRef.promise = null;
+        }
+      })();
+
+      inFlightSyncRef.promise = run;
+      return run;
     },
-    [applyRemoteWorkspace]
+    [applyRemoteWorkspace, inFlightSyncRef]
   );
 
   useEffect(() => {
     loginSession('usr-admin-01')
       .then(async (res) => {
-        setUser(res.user);
-        await syncWorkspaceNow(true);
+        if (res.workspaceState) {
+          applyRemoteWorkspace(res.workspaceState);
+          inFlightSyncRef.lastRunAt = Date.now();
+          setUser(res.user);
+        } else {
+          await syncWorkspaceNow(true);
+          setUser(res.user);
+        }
         await hydrateSavedLocalHandles();
       })
       .catch((err) => setAuthError(err instanceof Error ? err.message : 'Session initialization failed'));
-  }, [setUser, syncWorkspaceNow]);
+  }, [setUser, applyRemoteWorkspace, syncWorkspaceNow, inFlightSyncRef]);
 
   // Background watcher for active local .xlsx files & Cloud XLSX URLs across all workspace tabs
   useEffect(() => {
@@ -102,19 +139,22 @@ function PortalShell() {
     return () => clearInterval(timer);
   }, [user?.id, user?.role, liveConnections]);
 
-  // Real-time SSE broadcast + fallback revision sync for serverless deployments
+  // Real-time SSE broadcast (Node/Docker) + lightweight revision polling (Vercel serverless)
   useEffect(() => {
     if (!user) return;
 
-    const closeSse = openWorkspaceEventSource((evt) => {
-      const currentRev = useAnalyticsStore.getState().workspaceMeta.revision;
-      if (evt.revision > currentRev) {
-        syncWorkspaceNow(true);
-      }
-    });
+    const supportsSse = useAnalyticsStore.getState().workspaceMeta.supportsSse !== false;
+    const closeSse = supportsSse
+      ? openWorkspaceEventSource((evt) => {
+          const currentRev = useAnalyticsStore.getState().workspaceMeta.revision;
+          if (evt.revision > currentRev) {
+            syncWorkspaceNow(true);
+          }
+        })
+      : () => {};
 
     const onVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && Date.now() - inFlightSyncRef.lastRunAt > 3000) {
         syncWorkspaceNow(false);
       }
     };
@@ -123,10 +163,10 @@ function PortalShell() {
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && Date.now() - inFlightSyncRef.lastRunAt > 3000) {
         syncWorkspaceNow(false);
       }
-    }, 12_000);
+    }, 10_000);
 
     return () => {
       closeSse();
@@ -134,7 +174,7 @@ function PortalShell() {
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       clearInterval(interval);
     };
-  }, [user?.id, syncWorkspaceNow]);
+  }, [user?.id, workspaceMeta.supportsSse, syncWorkspaceNow, inFlightSyncRef]);
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeSection) || NAV_ITEMS[0];
 

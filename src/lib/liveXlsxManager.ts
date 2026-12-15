@@ -612,12 +612,6 @@ export async function syncLocalConnectionNow(
     ];
     storeAfter.setSelectedModels(nextSelectedModels);
     storeAfter.setSelectedColumns(nextSelectedCols);
-    if (removedModelIds.length > 0 || addedColumns.length > 0) {
-      updateWorkspaceConfigApi({
-        selectedModels: nextSelectedModels,
-        selectedColumns: nextSelectedCols,
-      }).catch(() => {});
-    }
 
     if (typeof lastRevision === 'number') {
       storeAfter.setWorkspaceMeta({ revision: lastRevision });
@@ -644,7 +638,28 @@ export async function syncLocalConnectionNow(
           }
         : c
     );
-    pushConnectionListToWorkspace(latestConns);
+    storeAfter.setLiveConnections(latestConns);
+    if (storeAfter.user && storeAfter.user.role !== 'Viewer') {
+      const configPatch: {
+        liveConnections: LiveXlsxConnection[];
+        selectedModels?: string[];
+        selectedColumns?: SelectedColumnSpec[];
+      } = { liveConnections: latestConns };
+      if (removedModelIds.length > 0 || addedColumns.length > 0) {
+        configPatch.selectedModels = nextSelectedModels;
+        configPatch.selectedColumns = nextSelectedCols;
+      }
+      updateWorkspaceConfigApi(configPatch)
+        .then((res) => {
+          useAnalyticsStore.getState().setWorkspaceMeta({
+            revision: res.revision,
+            updatedAt: res.updatedAt,
+            updatedBy: res.updatedBy,
+            storageMode: res.storageMode,
+          });
+        })
+        .catch(() => {});
+    }
     opts?.onDataUpdated?.();
     return true;
   } catch (err) {

@@ -92,9 +92,13 @@ export async function fetchDirectory(): Promise<{ entraConfigured: boolean; user
   return apiFetch('/api/auth/directory');
 }
 
-export async function loginSession(userId?: string): Promise<{ token: string; user: AuthUser }> {
+export async function loginSession(userId?: string): Promise<{
+  token: string;
+  user: AuthUser;
+  workspaceState?: WorkspaceSyncState;
+}> {
   if (userId) currentUserId = userId;
-  const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
+  const res = await apiFetch<{ token: string; user: AuthUser; workspaceState?: WorkspaceSyncState }>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ userId: currentUserId }),
   }, false);
@@ -127,6 +131,18 @@ export async function deleteDirectoryUserApi(userId: string): Promise<{ deleted:
   return apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
   });
+}
+
+export async function fetchWorkspaceRevision(): Promise<{
+  revision: number;
+  dataRevision: number;
+  updatedAt: string;
+  updatedBy: string;
+  eventType: string;
+  storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  supportsSse: boolean;
+}> {
+  return apiFetch('/api/workspace/revision');
 }
 
 export async function fetchWorkspaceState(): Promise<WorkspaceSyncState> {

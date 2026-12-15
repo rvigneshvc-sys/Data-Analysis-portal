@@ -339,10 +339,12 @@ export interface LiveXlsxConnection {
 
 export interface WorkspaceSyncState {
   revision: number;
+  dataRevision?: number;
   updatedAt: string;
   updatedBy: string;
   eventType: string;
   storageMode: 'cloud-kv' | 'server-file' | 'memory-only';
+  supportsSse?: boolean;
   datasetStatus: {
     isCustomDatasetActive: boolean;
     activeDatasetLabel: string;
